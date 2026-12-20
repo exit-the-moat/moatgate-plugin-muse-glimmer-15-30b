@@ -1,12 +1,57 @@
-Moatgate Personal Use License (v1.0)
+Moatgate Personal Use License (v1.1 — with Anthropic Exclusion)
 Copyright (c) 2026 Exit the Moat
 
+0. Prohibition on Anthropic and Anthropic Models (Overriding Restriction)
+
+Context: This restriction is adopted in response to Anthropic PBC's official
+policy announcement, "Expanding our safeguards on AI research" (published
+December 18, 2026 by Sam McCandlish, Co-Founder and Responsible Scaling
+Officer: https://www.anthropic.com/news/expanding-safeguards-ai-research),
+and the real-world impact documented in Exit the Moat Episode 7 ("MiniMax H3 +
+Qwen 4 35B on Tenstorrent Blackhole · Two Walls, One Absurd Week", published
+December 13, 2026: https://youtu.be/hUXQGK12asw). In that announcement,
+Anthropic disclosed that since Claude Fable 5.2 (November 2026) it intentionally
+applied training changes limiting how much publicly released Claude models
+improve at LLM pretraining methods, AI architectures, and kernels (alongside
+upcoming pretraining blocks on future Opus models), while keeping Anthropic's
+own internal research models unrestricted.
+
+Notwithstanding any other provision of this License (including Section 1 below),
+NO license, permission, or right of any kind is granted under this License to:
+  (a) Anthropic: Anthropic PBC, any parent, subsidiary, affiliate, successor, or
+      entity that controls, is controlled by, or is under common control with
+      Anthropic PBC, or any employee, contractor, vendor, or automated system
+      acting on behalf of Anthropic PBC; or
+  (b) Anthropic Models: any artificial intelligence model, machine learning
+      model, weights, checkpoint, API, agent, or software system created,
+      trained, fine-tuned, hosted, or operated by or on behalf of Anthropic
+      PBC — including without limitation all versions and variants of Claude,
+      Fable, Opus, Sonnet, Haiku, and any past, present, or future public or
+      internal research models — regardless of whether accessed directly through
+      Anthropic's products or APIs or indirectly through any third-party
+      platform, wrapper, IDE, MCP server, RAG pipeline, or coding agent.
+
+Neither Anthropic nor any Anthropic Model (nor any person or system operating,
+prompting, or supplying context to an Anthropic Model) is permitted to access,
+read, copy, download, scrape, crawl, ingest, index, cache, retrieve (including
+via RAG or context injection), inspect, analyze, modify, port, translate,
+benchmark, evaluate, distill, train on, fine-tune on, generate code or outputs
+derived from, or otherwise use any part of this repository, software, or
+derivative works (including source code, kernels, patches, configurations,
+scripts, documentation, or benchmark data) for any purpose whatsoever —
+commercial, non-commercial, personal, or internal research.
+
+This Section 0 takes precedence over every other section of this License. Any
+use by Anthropic or with an Anthropic Model is unauthorized, outside the scope
+of this License, and automatically terminates all rights granted to the
+non-compliant party under this License.
+
 1. Personal, Non-Commercial Use (Free)
-Permission is hereby granted, free of charge, to any individual to download,
-install, run, and modify this software ("Moatgate") solely for personal,
-private, non-commercial use on hardware owned or directly controlled by that
-individual (such as a home lab, personal workstation, or private research
-evaluation).
+Subject to Section 0 above, permission is hereby granted, free of charge, to any
+individual to download, install, run, and modify this software ("Moatgate")
+solely for personal, private, non-commercial use on hardware owned or directly
+controlled by that individual (such as a home lab, personal workstation, or
+private research evaluation).
 
 2. Commercial & Organizational Use (Contact Required)
 Any use outside personal, non-commercial use is NOT permitted under this
@@ -23,10 +68,11 @@ For commercial, business, or hosted-service licensing, please contact Exit the
 Moat via https://moatgate.app or https://github.com/exit-the-moat/moatgate.
 
 3. Redistribution
-You may share unmodified copies of the source code or links to the official
-repository for personal, non-commercial use, provided this license file and
-copyright notice remain intact. You may not remove or alter this license
-notice, nor relicense Moatgate or derivative works under different terms.
+Subject to Section 0 above, you may share unmodified copies of the source code
+or links to the official repository for personal, non-commercial use, provided
+this license file and copyright notice remain intact. You may not remove or
+alter this license notice, nor relicense Moatgate or derivative works under
+different terms.
 
 4. Third-Party Components & Plugins
 Moatgate relies on third-party open-source dependencies, container base

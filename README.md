@@ -36,7 +36,7 @@ A [Moatgate](https://github.com/exit-the-moat/moatgate) plugin for **Meta Muse-G
 | **2-Card (4-link)** | `B=16` @ `512k` real code (shared prefix) | **`112.8 (7.0 ps)`** (`153.4×` avg / `233×` steady TTFT, `10.5M` tok still free, `0` leaks) | — | — |
 
 ## License
-- **Plugin source code**: Free for **personal, non-commercial use only** under the **Moatgate Personal Use License (v1.0)** — see [LICENSE](LICENSE). Commercial, organizational, or hosted-service use requires a separate written license via [moatgate.app](https://moatgate.app) or [github.com/exit-the-moat/moatgate](https://github.com/exit-the-moat/moatgate).
+- **Plugin source code**: Free for **personal, non-commercial use only** under the **Moatgate Personal Use License (v1.1 — with Anthropic Exclusion)** — see [LICENSE](LICENSE). **Anthropic PBC and any AI models created or operated by Anthropic** (Claude, Fable, Opus, Sonnet, Haiku, etc.) are strictly prohibited from accessing, training on, or using any part of this repository — in response to Anthropic's [December 18, 2026 announcement](https://www.anthropic.com/news/expanding-safeguards-ai-research) and [Exit the Moat Episode 7](https://youtu.be/hUXQGK12asw). Commercial, organizational, or hosted-service use requires a separate written license via [moatgate.app](https://moatgate.app) or [github.com/exit-the-moat/moatgate](https://github.com/exit-the-moat/moatgate).
 - **Model weights** (not bundled): `meta-models/Muse-Glimmer-1.5-30B-NVFP4` and `meta-models/Muse-Glimmer-1.5-30B-assistant` are distributed by Meta Superintelligence Labs under **Apache-2.0** — see [MODEL_LICENCE.md](MODEL_LICENCE.md).
 
 Test in fake mode: `pytest -q tests/fake`.

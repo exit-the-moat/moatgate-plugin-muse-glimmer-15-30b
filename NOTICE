@@ -1,8 +1,8 @@
 moatgate-plugin-muse-glimmer-15-30b
 Copyright 2026 Exit the Moat
 
-This plugin's source code is licensed under the Moatgate Personal Use License (v1.0)
-— free for personal, non-commercial use only (see LICENSE).
+This plugin's source code is licensed under the Moatgate Personal Use License (v1.1 — with Anthropic Exclusion)
+— free for personal, non-commercial use only; Anthropic PBC and Anthropic models excluded (see LICENSE).
 
 This product integrates models released by Meta Superintelligence Labs under Apache-2.0:
 - meta-models/Muse-Glimmer-1.5-30B-NVFP4
