@@ -30,6 +30,85 @@ if [[ "$NCARDS" -ne 1 && "$NCARDS" -ne 2 ]]; then
 fi
 
 MGD_PATH="${MUSE_MGD_PATH:-${TT_MESH_GRAPH_DESC_PATH:-}}"
+if [[ "$NCARDS" -eq 2 && -z "$MGD_PATH" ]]; then
+  # Dynamically select 2-cable (4-link) vs 1-cable (2-link) MGD based on actual pair link count.
+  PAIR_LINKS=""
+  if [[ -n "${MUSE_PAIR_LINKS:-}" && "${MUSE_PAIR_LINKS}" =~ ^[0-9]+$ ]]; then
+    PAIR_LINKS="${MUSE_PAIR_LINKS}"
+  elif [[ -n "${MUSE_CABLES:-}" && "${MUSE_CABLES}" =~ ^[0-9]+$ ]]; then
+    PAIR_LINKS=$(( MUSE_CABLES * 2 ))
+  elif [[ -n "${MOATGATE_CARD_LINKS:-}" ]]; then
+    PAIR_LINKS="$(python3 - "${CARD_ARR[0]}" "${CARD_ARR[1]}" "${MOATGATE_CARD_LINKS}" <<'PY' 2>/dev/null || true
+import sys
+c0, c1, spec = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3].strip()
+low = spec.lower()
+if low in ("ring", "pair", "pairs", "auto"):
+    print(2)
+    raise SystemExit(0)
+target = {c0, c1}
+total = 0
+for tok in spec.split(","):
+    t = tok.strip()
+    if not t or "-" not in t:
+        continue
+    mult = 2
+    for sep in (":", "="):
+        if sep in t:
+            t, suf = t.split(sep, 1)
+            suf = suf.strip().lower()
+            if suf.endswith("c") and suf[:-1].isdigit():
+                mult = int(suf[:-1]) * 2
+            elif suf.isdigit():
+                mult = int(suf)
+            break
+    a_s, b_s = t.split("-", 1)
+    try:
+        if {int(a_s.strip()), int(b_s.strip())} == target:
+            total += mult
+    except ValueError:
+        pass
+if total > 0:
+    print(total)
+PY
+)"
+  fi
+  if [[ -z "$PAIR_LINKS" ]] && command -v tt-smi >/dev/null 2>&1; then
+    PAIR_LINKS="$(tt-smi -s 2>/dev/null | python3 - "${CARD_ARR[0]}" "${CARD_ARR[1]}" <<'PY' 2>/dev/null || true
+import json, sys
+c0, c1 = int(sys.argv[1]), int(sys.argv[2])
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+conns = data.get("eth_connections") or data.get("connections") or []
+target = {c0, c1}
+total = 0
+for item in conns if isinstance(conns, list) else []:
+    if isinstance(item, dict):
+        a = item.get("chip_a", item.get("src_chip", item.get("a")))
+        b = item.get("chip_b", item.get("dst_chip", item.get("b")))
+        try:
+            if {int(a), int(b)} == target:
+                total += int(item.get("links", item.get("channels", 1)))
+        except (TypeError, ValueError):
+            pass
+    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+        try:
+            if {int(item[0]), int(item[1])} == target:
+                total += 1
+        except (TypeError, ValueError):
+            pass
+if total > 0:
+    print(total)
+PY
+)"
+  fi
+  if [[ -n "$PAIR_LINKS" && "$PAIR_LINKS" -ge 4 && -f "${SCRIPT_DIR}/mgd/mgd_1x2_2cable.textproto" ]]; then
+    MGD_PATH="${SCRIPT_DIR}/mgd/mgd_1x2_2cable.textproto"
+  elif [[ -f "${SCRIPT_DIR}/mgd/mgd_1x2_1cable.textproto" ]]; then
+    MGD_PATH="${SCRIPT_DIR}/mgd/mgd_1x2_1cable.textproto"
+  fi
+fi
 
 KV_MODE="${MUSE_KV_MODE:-bf4}"
 ONCARD_LOOP="${MUSE_ONCARD_LOOP:-1}"
@@ -89,7 +168,11 @@ if [[ ! -f "${DF2_DIR}/model.safetensors" ]]; then
   exit 3
 fi
 
-CACHE_DIR="${MUSE_CACHE_DIR:-${MOATGATE_CACHE_DIR:-/mnt/nvme/muse15-cache}}"
+DEFAULT_CACHE_DIR="${HOME:-/tmp}/.cache/moatgate/muse15"
+if [[ -d /mnt/nvme/muse15-cache ]]; then
+  DEFAULT_CACHE_DIR="/mnt/nvme/muse15-cache"
+fi
+CACHE_DIR="${MUSE_CACHE_DIR:-${MOATGATE_CACHE_DIR:-${DEFAULT_CACHE_DIR}}}"
 mkdir -p "$CACHE_DIR"
 
 PY_INNER="
@@ -163,12 +246,16 @@ if [[ "$IN_CONTAINER" -eq 1 ]]; then
   export MUSE_MODEL_DIR="${TARGET_DIR}"
   export MUSE_DF2_DIR="${DF2_DIR}"
   export MUSE_CACHE_DIR="${CACHE_DIR}"
+  export MOATGATE_CACHE_DIR="${CACHE_DIR}"
   export MUSE_ND="${NCARDS}"
   export MUSE_KV_MODE="${KV_MODE}"
   export MUSE_ONCARD_LOOP="${ONCARD_LOOP}"
   export MUSE_V4_FAST_EXP="${FAST_EXP}"
   export MUSE_MAX_STREAMS="${MAX_STREAMS}"
-  [[ -n "$MGD_PATH" ]] && export TT_MESH_GRAPH_DESC_PATH="$MGD_PATH"
+  if [[ -n "$MGD_PATH" ]]; then
+    export MUSE_MGD_PATH="$MGD_PATH"
+    export TT_MESH_GRAPH_DESC_PATH="$MGD_PATH"
+  fi
   export SERVE_MODEL_ID="muse-glimmer-15-30b"
   export SERVE_TOK_PATH="${TARGET_DIR}/tokenizer.json"
   export SERVE_CHAT_TEMPLATE="${TARGET_DIR}/chat_template.jinja"
@@ -258,7 +345,8 @@ podman rm -f "$CNAME" >/dev/null 2>&1 || true
 
 EXTRA_POD_ARGS=()
 if [[ -n "$MGD_PATH" && -f "$MGD_PATH" ]]; then
-  EXTRA_POD_ARGS+=(-v "${MGD_PATH}:${MGD_PATH}:ro" -e "TT_MESH_GRAPH_DESC_PATH=${MGD_PATH}")
+  MGD_CONT="/opt/muse15/$(basename "$MGD_PATH")"
+  EXTRA_POD_ARGS+=(-v "${MGD_PATH}:${MGD_CONT}:ro" -e "MUSE_MGD_PATH=${MGD_CONT}" -e "TT_MESH_GRAPH_DESC_PATH=${MGD_CONT}")
 fi
 
 podman run --rm --name "$CNAME" --network=host \
@@ -266,7 +354,8 @@ podman run --rm --name "$CNAME" --network=host \
   -v /dev/hugepages-1G:/dev/hugepages-1G \
   -v "${CODE_HOST}:/opt/muse15" \
   -v "${SCRIPT_DIR}/adapter/serve_muse.py:/opt/muse15/serve_muse.py:ro" \
-  -v "${CACHE_DIR}:/mnt/nvme/muse15-cache" \
+  -v "${SCRIPT_DIR}/mgd:/opt/muse15/mgd:ro" \
+  -v "${CACHE_DIR}:/cache/muse15" \
   -v "${TARGET_DIR}:/models/muse15:ro" \
   -v "${DF2_DIR}:/models/muse15_df2:ro" \
   "${EXTRA_POD_ARGS[@]}" \
@@ -274,7 +363,8 @@ podman run --rm --name "$CNAME" --network=host \
   -e "ADAPTER_DIR=/opt/muse15" \
   -e "MUSE_MODEL_DIR=/models/muse15" \
   -e "MUSE_DF2_DIR=/models/muse15_df2" \
-  -e "MUSE_CACHE_DIR=/mnt/nvme/muse15-cache" \
+  -e "MUSE_CACHE_DIR=/cache/muse15" \
+  -e "MOATGATE_CACHE_DIR=/cache/muse15" \
   -e "MUSE_ND=${NCARDS}" \
   -e "MUSE_KV_MODE=${KV_MODE}" \
   -e "MUSE_ONCARD_LOOP=${ONCARD_LOOP}" \
@@ -289,8 +379,8 @@ podman run --rm --name "$CNAME" --network=host \
   -e "SERVE_DRAM_HEADROOM_GB=${DRAM_HEADROOM_GB}" \
   -e "TT_LOGGER_LEVEL=Error" \
   -e "TT_METAL_HOME=${TT_HOME_HOST}" \
-  -e "TT_METAL_CACHE=/mnt/nvme/muse15-cache/ttjit_muse15_${CARDS//,/_}" \
-  -e "TT_METAL_LOGS_PATH=/mnt/nvme/muse15-cache/ttlogs_muse15_${PORT}" \
+  -e "TT_METAL_CACHE=/cache/muse15/ttjit_muse15_${CARDS//,/_}" \
+  -e "TT_METAL_LOGS_PATH=/cache/muse15/ttlogs_muse15_${PORT}" \
   -e "TT_METAL_INSPECTOR=0" \
   -e "PYTHONPATH=${TT_HOME_HOST}:${TT_HOME_HOST}/ttnn:/opt/muse15" \
   -e "PYTHONDONTWRITEBYTECODE=1" \

@@ -17,7 +17,10 @@ import json
 import math
 import os
 import queue
+import re
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -25,7 +28,7 @@ import traceback
 import uuid
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 for _p in (
     os.environ.get("MUSE_CODE_DIR", ""),
@@ -44,6 +47,7 @@ MUSE_ND = int(os.environ.get("MUSE_ND", "2"))
 KV_MODE = os.environ.get("MUSE_KV_MODE", "bf4")
 MAX_STREAMS = max(1, min(16, int(os.environ.get("MUSE_MAX_STREAMS", "8"))))
 DRAM_HEADROOM_GB = float(os.environ.get("SERVE_DRAM_HEADROOM_GB", "4.0"))
+SERVE_WARMUP = os.environ.get("MUSE_SERVE_WARMUP", "1").strip().lower() not in ("0", "false", "no", "off")
 _DEFAULT_MODEL_DIR = "/models/muse15"
 if not os.path.isdir(_DEFAULT_MODEL_DIR):
     try:
@@ -52,8 +56,152 @@ if not os.path.isdir(_DEFAULT_MODEL_DIR):
     except Exception:
         pass
 MODEL_DIR = os.environ.get("MUSE_MODEL_DIR", _DEFAULT_MODEL_DIR)
+DF2_DIR = os.environ.get("MUSE_DF2_DIR") or None
+CACHE_DIR = os.environ.get("MUSE_CACHE_DIR") or os.environ.get("MOATGATE_CACHE_DIR") or None
 TOK_PATH = os.environ.get("SERVE_TOK_PATH", os.path.join(MODEL_DIR, "tokenizer.json"))
-MGD_PATH = os.environ.get("MUSE_MGD_PATH") or os.environ.get("TT_MESH_GRAPH_DESC_PATH") or None
+
+
+def _parse_pair_cards(cards_str: Optional[str]) -> Optional[Tuple[int, int]]:
+    raw = cards_str if cards_str is not None else (
+        os.environ.get("MOATGATE_CARDS") or os.environ.get("TT_VISIBLE_DEVICES") or ""
+    )
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _detect_pair_links_from_env(c0: int, c1: int, card_links: Optional[str] = None) -> Optional[int]:
+    """Return Ethernet link count (4 for 2-cable, 2 for 1-cable) from env vars, or None if unknown."""
+    explicit_links = os.environ.get("MUSE_PAIR_LINKS", "").strip()
+    if explicit_links.isdigit():
+        return int(explicit_links)
+    explicit_cables = os.environ.get("MUSE_CABLES", "").strip()
+    if explicit_cables.isdigit():
+        return int(explicit_cables) * 2
+
+    spec = (card_links if card_links is not None else os.environ.get("MOATGATE_CARD_LINKS", "")).strip()
+    if not spec:
+        return None
+    low = spec.lower()
+    if low in ("ring", "pair", "pairs", "auto"):
+        return 2
+    target = {c0, c1}
+    matched_links = 0
+    for tok in spec.split(","):
+        t = tok.strip()
+        if not t or "-" not in t:
+            continue
+        mult = 2
+        if ":" in t:
+            t, suffix = t.split(":", 1)
+            suf = suffix.strip().lower()
+            if suf.endswith("c") and suf[:-1].isdigit():
+                mult = int(suf[:-1]) * 2
+            elif suf.isdigit():
+                mult = int(suf)
+        elif "=" in t:
+            t, suffix = t.split("=", 1)
+            suf = suffix.strip().lower()
+            if suf.endswith("c") and suf[:-1].isdigit():
+                mult = int(suf[:-1]) * 2
+            elif suf.isdigit():
+                mult = int(suf)
+        a_s, b_s = t.split("-", 1)
+        try:
+            a_i, b_i = int(a_s.strip()), int(b_s.strip())
+        except ValueError:
+            continue
+        if {a_i, b_i} == target:
+            matched_links += mult
+    return matched_links if matched_links > 0 else None
+
+
+def _detect_pair_links_from_ttsmi(c0: int, c1: int) -> Optional[int]:
+    """Query `tt-smi -s` for active Ethernet links between PCIe card indices c0 and c1."""
+    ttsmi = shutil.which("tt-smi")
+    if not ttsmi:
+        return None
+    try:
+        proc = subprocess.run([ttsmi, "-s"], capture_output=True, text=True, timeout=5, check=False)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        data = json.loads(proc.stdout)
+    except Exception:
+        return None
+    conns = data.get("eth_connections") or data.get("connections") or []
+    if not isinstance(conns, list):
+        return None
+    target = {c0, c1}
+    count = 0
+    for item in conns:
+        if isinstance(item, dict):
+            a = item.get("chip_a", item.get("src_chip", item.get("a")))
+            b = item.get("chip_b", item.get("dst_chip", item.get("b")))
+            try:
+                if {int(a), int(b)} == target:
+                    count += int(item.get("links", item.get("channels", 1)))
+            except (TypeError, ValueError):
+                continue
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            try:
+                if {int(item[0]), int(item[1])} == target:
+                    count += 1
+            except (TypeError, ValueError):
+                continue
+    return count if count > 0 else None
+
+
+def resolve_mgd_path(
+    nd: int,
+    cards_str: Optional[str] = None,
+    card_links: Optional[str] = None,
+    mgd_dir: Optional[str] = None,
+    allow_ttsmi: bool = True,
+) -> Optional[str]:
+    """Resolve MGD path dynamically for 2-card mode (4-link 2-cable vs 2-link 1-cable)."""
+    explicit = os.environ.get("MUSE_MGD_PATH") or os.environ.get("TT_MESH_GRAPH_DESC_PATH")
+    if explicit:
+        return explicit
+    if nd != 2:
+        return None
+
+    cand_dirs: List[str] = []
+    if mgd_dir:
+        cand_dirs.append(mgd_dir)
+    plugin_mgd = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mgd")
+    cand_dirs.append(plugin_mgd)
+    code_dir = os.environ.get("MUSE_CODE_DIR", "/opt/muse15")
+    cand_dirs.append(os.path.join(code_dir, "kernels", "ccl"))
+
+    def _find(name: str) -> Optional[str]:
+        for d in cand_dirs:
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
+        return None
+
+    links: Optional[int] = None
+    pair = _parse_pair_cards(cards_str)
+    if pair is not None:
+        links = _detect_pair_links_from_env(pair[0], pair[1], card_links=card_links)
+        if links is None and allow_ttsmi:
+            links = _detect_pair_links_from_ttsmi(pair[0], pair[1])
+    elif os.environ.get("MUSE_PAIR_LINKS", "").strip().isdigit():
+        links = int(os.environ["MUSE_PAIR_LINKS"].strip())
+    elif os.environ.get("MUSE_CABLES", "").strip().isdigit():
+        links = int(os.environ["MUSE_CABLES"].strip()) * 2
+
+    if links is not None and links >= 4:
+        return _find("mgd_1x2_2cable.textproto") or _find("mgd_1x2_1cable.textproto")
+    # Safe default: 1-cable (2-link) works on both 1-cable and 2-cable pairs without fabric init failure
+    return _find("mgd_1x2_1cable.textproto") or _find("mgd_1x2_2cable.textproto")
+
+
+MGD_PATH = resolve_mgd_path(MUSE_ND, allow_ttsmi=False)
 
 BOS_TOKEN = "<|begin_of_text|>"
 EOS_TOKEN = "<|end_of_text|>"
@@ -313,6 +461,205 @@ def _normalize_stops(stop) -> List[str]:
     return stops
 
 
+_CHANNEL_HEADER_RE = re.compile(
+    r"^\s*(?:<\|eom\|>\s*)?(?:<\|start\|>\s*)?(?:assistant\s+)?to=([a-zA-Z0-9_.-]+)\s*<\|message\|>"
+)
+_CONTROL_TOKEN_RE = re.compile(r"<\|(?:start|message|eom|eot|end_of_text)\|>")
+_BOUNDARY_TAGS = ("<|eom|>", "<|start|>", "<|eot|>", "<|end_of_text|>")
+_MAX_TAG_LEN = max(len(t) for t in _BOUNDARY_TAGS)
+
+
+def _could_be_header_prefix(s: str) -> bool:
+    """Return True iff `s` could still grow into a valid Muse channel header."""
+    i = 0
+    n = len(s)
+
+    def skip_ws(pos: int) -> int:
+        while pos < n and s[pos].isspace():
+            pos += 1
+        return pos
+
+    def match_opt_lit(pos: int, lit: str) -> Tuple[int, bool]:
+        rem = s[pos:]
+        if rem.startswith(lit):
+            return pos + len(lit), False
+        if lit.startswith(rem):
+            return n, True
+        return pos, False
+
+    i = skip_ws(i)
+    if i == n:
+        return True
+    if s[i] == "<":
+        i2, partial = match_opt_lit(i, "<|eom|>")
+        if partial:
+            return True
+        if i2 > i:
+            i = skip_ws(i2)
+            if i == n:
+                return True
+    if i < n and s[i] == "<":
+        i2, partial = match_opt_lit(i, "<|start|>")
+        if partial:
+            return True
+        if i2 > i:
+            i = skip_ws(i2)
+            if i == n:
+                return True
+    if i < n and s[i] == "a":
+        i2, partial = match_opt_lit(i, "assistant")
+        if partial:
+            return True
+        if i2 > i:
+            if i2 == n:
+                return True
+            if s[i2].isspace():
+                i = skip_ws(i2)
+                if i == n:
+                    return True
+            else:
+                return False
+    rem = s[i:]
+    if not rem:
+        return True
+    if "to=".startswith(rem):
+        return True
+    if not rem.startswith("to="):
+        return False
+    i += 3
+    j = i
+    while j < n and (s[j].isalnum() or s[j] in "_.-"):
+        j += 1
+    if j == n:
+        return True
+    i = skip_ws(j)
+    if i == n:
+        return True
+    rem = s[i:]
+    return "<|message|>".startswith(rem) or rem.startswith("<|message|>")
+
+
+def _trailing_tag_prefix_len(s: str) -> int:
+    """Length of the longest suffix of `s` that is a non-empty prefix of a boundary control tag."""
+    max_k = min(len(s), _MAX_TAG_LEN - 1)
+    for k in range(max_k, 0, -1):
+        suf = s[-k:]
+        if suf[0] == "<" and any(tag.startswith(suf) for tag in _BOUNDARY_TAGS):
+            return k
+    return 0
+
+
+class MuseChannelParser:
+    """Incremental parser splitting Muse-Glimmer-1.5 channels into reasoning_content and content.
+
+    Handles both streaming SSE deltas and non-streaming responses:
+      - `to=self<|message|>...` -> emits `("reasoning", text)`
+      - `to=user<|message|>...` -> emits `("content", text)`
+      - Other recipients (e.g. `to=commentary`) are not leaked into `content`
+      - Plain responses without channel markers fall back cleanly to `("content", text)`
+      - Strips all control tokens (`<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`, `<|end_of_text|>`)
+    """
+
+    def __init__(self) -> None:
+        self.state: str = "INIT"  # INIT | HEADER | BODY
+        self.channel: str = "content"  # reasoning | content | ignore
+        self.buf: str = ""
+
+    def _set_recipient(self, recipient: str) -> None:
+        rec = recipient.strip().lower()
+        if rec == "self":
+            self.channel = "reasoning"
+        elif rec == "user":
+            self.channel = "content"
+        else:
+            self.channel = "ignore"
+
+    def feed(self, delta: str) -> List[Tuple[str, str]]:
+        if not delta:
+            return []
+        self.buf += delta
+        out: List[Tuple[str, str]] = []
+        while self.buf:
+            if self.state == "INIT":
+                m = _CHANNEL_HEADER_RE.match(self.buf)
+                if m:
+                    self._set_recipient(m.group(1))
+                    self.buf = self.buf[m.end():]
+                    self.state = "BODY"
+                    continue
+                if _could_be_header_prefix(self.buf):
+                    break
+                self.channel = "content"
+                self.state = "BODY"
+                continue
+
+            if self.state == "HEADER":
+                m = _CHANNEL_HEADER_RE.match(self.buf)
+                if m:
+                    self._set_recipient(m.group(1))
+                    self.buf = self.buf[m.end():]
+                    self.state = "BODY"
+                    continue
+                if _could_be_header_prefix(self.buf):
+                    break
+                # Unexpected text after <|eom|>: scan forward for next <|message|> if any
+                msg_pos = self.buf.find("<|message|>")
+                if msg_pos >= 0:
+                    self.buf = self.buf[msg_pos + len("<|message|>"):]
+                    self.channel = "ignore"
+                    self.state = "BODY"
+                    continue
+                if len(self.buf) > 96:
+                    self.buf = ""
+                break
+
+            # self.state == "BODY"
+            earliest_pos = -1
+            earliest_tag = ""
+            for tag in _BOUNDARY_TAGS:
+                p = self.buf.find(tag)
+                if p >= 0 and (earliest_pos < 0 or p < earliest_pos):
+                    earliest_pos = p
+                    earliest_tag = tag
+            if earliest_pos >= 0:
+                chunk = self.buf[:earliest_pos]
+                if chunk and self.channel in ("reasoning", "content"):
+                    out.append((self.channel, chunk))
+                self.buf = self.buf[earliest_pos + len(earliest_tag):]
+                self.state = "HEADER"
+                continue
+            hold = _trailing_tag_prefix_len(self.buf)
+            emit = self.buf[: len(self.buf) - hold] if hold else self.buf
+            self.buf = self.buf[len(self.buf) - hold :] if hold else ""
+            if emit and self.channel in ("reasoning", "content"):
+                out.append((self.channel, emit))
+            break
+        return out
+
+    def flush(self) -> List[Tuple[str, str]]:
+        out: List[Tuple[str, str]] = []
+        if not self.buf:
+            return out
+        if self.state == "INIT":
+            m = _CHANNEL_HEADER_RE.match(self.buf)
+            if m:
+                self._set_recipient(m.group(1))
+                rest = _CONTROL_TOKEN_RE.sub("", self.buf[m.end():])
+                if rest and self.channel in ("reasoning", "content"):
+                    out.append((self.channel, rest))
+            elif not _could_be_header_prefix(self.buf):
+                cleaned = _CONTROL_TOKEN_RE.sub("", self.buf)
+                if cleaned:
+                    out.append(("content", cleaned))
+        elif self.state == "BODY":
+            cleaned = _CONTROL_TOKEN_RE.sub("", self.buf)
+            if cleaned and self.channel in ("reasoning", "content"):
+                out.append((self.channel, cleaned))
+        # In HEADER state, discard incomplete trailing control header
+        self.buf = ""
+        return out
+
+
 @dataclass
 class _GenRequest:
     prompt_ids: List[int]
@@ -356,21 +703,54 @@ class MuseServingBridge:
         t0 = time.perf_counter()
         log(f"Loading tokenizer from {TOK_PATH} ...")
         self.tok = Tokenizer.from_file(TOK_PATH)
-        log(f"Loading MuseDF2Engine (nd={self.nd}, kv_mode={self.kv_mode}, max_streams={self.max_streams}, mgd={MGD_PATH}) ...")
+        mgd = resolve_mgd_path(self.nd)
+        log(f"Loading MuseDF2Engine (nd={self.nd}, kv_mode={self.kv_mode}, max_streams={self.max_streams}, mgd={mgd}, cache_dir={CACHE_DIR}) ...")
         from muse_df2_engine import MuseDF2Engine
 
-        self.engine = MuseDF2Engine(
+        eng_kw = dict(
             nd=self.nd,
             kv_mode=self.kv_mode,
             max_streams=self.max_streams,
-            mgd_path=MGD_PATH,
+            mgd_path=mgd,
             fast_ar=True if self.nd == 2 else None,
             headroom_gb=DRAM_HEADROOM_GB,
             use_trace=True,
         )
+        if CACHE_DIR:
+            eng_kw["cache_dir"] = CACHE_DIR
+        if DF2_DIR:
+            eng_kw["df2_ckpt_path"] = DF2_DIR
+        self.engine = MuseDF2Engine(**eng_kw)
+        if SERVE_WARMUP:
+            self._warmup_engine()
         self.load_s = time.perf_counter() - t0
         self.ready = True
         log(f"READY in {self.load_s:.1f}s (nd={self.nd}, kv_mode={self.kv_mode}, max_streams={self.max_streams})")
+
+    def _warmup_engine(self) -> None:
+        """Pre-warm B=1 eager + trace capture before READY so the first user request hits traced decode."""
+        if self.engine is None or not (
+            hasattr(self.engine, "prefill_stream") and hasattr(self.engine, "step_batch_df2")
+        ):
+            return
+        t_w0 = time.perf_counter()
+        try:
+            dummy_ids = self.tok.encode("Hello").ids if self.tok is not None else [1, 2, 3, 4]
+            if not dummy_ids:
+                dummy_ids = [1, 2, 3, 4]
+            self.engine.prefill_stream(0, dummy_ids, save_ckpt=False)
+            # Cycle 1 warms eager kernels; Cycle 2 captures & executes the on-card trace for (B=1, db=0).
+            self.engine.step_batch_df2([0])
+            self.engine.step_batch_df2([0])
+        except Exception as exc:  # noqa: BLE001
+            log(f"startup warmup skipped ({exc!r})")
+        finally:
+            if hasattr(self.engine, "release_stream"):
+                try:
+                    self.engine.release_stream(0)
+                except Exception:
+                    pass
+        log(f"startup trace warmup done in {time.perf_counter() - t_w0:.1f}s")
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -407,9 +787,18 @@ class MuseServingBridge:
         }
         st.req.out_q.put(("", reason, stats))
         st.req.out_q.put(None)
+        freed_sid = st.stream_id
         if hasattr(self.engine, "release_stream"):
-            self.engine.release_stream(st.stream_id)
-        self.active.pop(st.stream_id, None)
+            self.engine.release_stream(freed_sid)
+        self.active.pop(freed_sid, None)
+        # Keep active stream IDs contiguous [0..B-1] so the 100% on-card single-trace loop never drops out.
+        if self.active and hasattr(self.engine, "move_stream_slot"):
+            max_sid = max(self.active.keys())
+            if max_sid > freed_sid:
+                self.engine.move_stream_slot(max_sid, freed_sid)
+                moved = self.active.pop(max_sid)
+                moved.stream_id = freed_sid
+                self.active[freed_sid] = moved
 
     def _emit_delta(self, st: _ActiveStream, new_ids: List[int]) -> Optional[str]:
         if not new_ids:
@@ -487,7 +876,7 @@ class MuseServingBridge:
                         self._finish_stream(self.active[sid], "stop")
                 if not self.active:
                     continue
-                sids = list(self.active.keys())
+                sids = sorted(self.active.keys())
                 if getattr(self, "_last_sids", None) != sids:
                     self._last_sids = list(sids)
                     log(f"step_batch_df2 sids={sids}")
@@ -652,26 +1041,45 @@ class OpenAIMuseHandler(BaseHTTPRequestHandler):
 
         if not stream:
             try:
-                chunks = []
+                parser = MuseChannelParser() if is_chat else None
+                content_chunks: List[str] = []
+                reasoning_chunks: List[str] = []
                 fin = "stop"
                 stats = {}
                 for delta, fin_r, st in BRIDGE.submit_generate(prompt_ids=prompt_ids, max_tokens=max_tokens, stop=stop):
                     if delta:
-                        chunks.append(delta)
+                        if parser is not None:
+                            for ch, txt in parser.feed(delta):
+                                if ch == "reasoning":
+                                    reasoning_chunks.append(txt)
+                                elif ch == "content":
+                                    content_chunks.append(txt)
+                        else:
+                            content_chunks.append(delta)
                     if fin_r is not None:
                         fin = fin_r
                     if st is not None:
                         stats = st
-                text = "".join(chunks)
+                if parser is not None:
+                    for ch, txt in parser.flush():
+                        if ch == "reasoning":
+                            reasoning_chunks.append(txt)
+                        elif ch == "content":
+                            content_chunks.append(txt)
+                text = "".join(content_chunks)
+                reasoning_text = "".join(reasoning_chunks)
                 usage = {
                     "prompt_tokens": stats.get("prompt_tokens", len(prompt_ids)),
                     "completion_tokens": stats.get("completion_tokens", 0),
                     "total_tokens": stats.get("total_tokens", len(prompt_ids)),
                 }
                 if is_chat:
+                    msg_obj = {"role": "assistant", "content": text}
+                    if reasoning_text:
+                        msg_obj["reasoning_content"] = reasoning_text
                     resp = {
                         "id": cid, "object": "chat.completion", "created": created, "model": req_model,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": fin}],
+                        "choices": [{"index": 0, "message": msg_obj, "finish_reason": fin}],
                         "usage": usage, "timings": stats,
                     }
                 else:
@@ -703,15 +1111,20 @@ class OpenAIMuseHandler(BaseHTTPRequestHandler):
                     "id": cid, "object": "chat.completion.chunk", "created": created, "model": req_model,
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
                 })
+            parser = MuseChannelParser() if is_chat else None
             fin = "stop"
             stats = {}
             for delta, fin_r, st in BRIDGE.submit_generate(prompt_ids=prompt_ids, max_tokens=max_tokens, stop=stop):
                 if delta:
-                    if is_chat:
-                        sse_send({
-                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": req_model,
-                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
-                        })
+                    if parser is not None:
+                        for ch, txt in parser.feed(delta):
+                            if not txt:
+                                continue
+                            delta_obj = {"reasoning_content": txt} if ch == "reasoning" else {"content": txt}
+                            sse_send({
+                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": req_model,
+                                "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                            })
                     else:
                         sse_send({
                             "id": cid, "object": "text_completion", "created": created, "model": req_model,
@@ -721,6 +1134,15 @@ class OpenAIMuseHandler(BaseHTTPRequestHandler):
                     fin = fin_r
                 if st is not None:
                     stats = st
+            if parser is not None:
+                for ch, txt in parser.flush():
+                    if not txt:
+                        continue
+                    delta_obj = {"reasoning_content": txt} if ch == "reasoning" else {"content": txt}
+                    sse_send({
+                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": req_model,
+                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
+                    })
 
             final_obj = {
                 "id": cid,
