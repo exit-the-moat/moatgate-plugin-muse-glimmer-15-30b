@@ -1,0 +1,784 @@
+# SPDX-License-Identifier: LicenseRef-Moatgate-Personal-Use-1.0
+"""Moatgate Continuous-Batching OpenAI HTTP/SSE Server for Muse-Glimmer-1.5-30B (1/2/4x p150a).
+
+Features:
+  - Exact Muse-Glimmer-1.5 chat template rendering (matching chat_template.jinja:
+    <|begin_of_text|>, <|start|>, <|message|>, <|eot|>, <|eom|>, reasoning_effort,
+    <atem:function_calls> tools, JSON schema response_format).
+  - Full H2-04 strict request validation (non-dict JSON, bool/non-finite/non-zero temperature,
+    invalid max_tokens/max_completion_tokens, non-dict messages, invalid stop).
+  - Continuous-batching scheduler supporting B=1..8 active DFlash2 streams with shared
+    PagedPrefixTree hit/commit tracking and streaming SSE deltas.
+  - Exposes timings stats: prefill_tok_s, decode_tok_s, mean_al, prefix_hit_tokens, kv_mode.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import queue
+import signal
+import sys
+import threading
+import time
+import traceback
+import uuid
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Dict, List, Optional
+
+for _p in (
+    os.environ.get("MUSE_CODE_DIR", ""),
+    os.environ.get("ADAPTER_DIR", ""),
+    "/opt/muse15",
+):
+    if _p and os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from tokenizers import Tokenizer  # noqa: E402
+
+MODEL_ID = os.environ.get("SERVE_MODEL_ID", "muse-glimmer-1.5-30b")
+HOST = os.environ.get("SERVE_HOST", "127.0.0.1")
+PORT = int(os.environ.get("SERVE_PORT", "8092"))
+MUSE_ND = int(os.environ.get("MUSE_ND", "2"))
+KV_MODE = os.environ.get("MUSE_KV_MODE", "bf4")
+MAX_STREAMS = max(1, min(16, int(os.environ.get("MUSE_MAX_STREAMS", "8"))))
+DRAM_HEADROOM_GB = float(os.environ.get("SERVE_DRAM_HEADROOM_GB", "4.0"))
+_DEFAULT_MODEL_DIR = "/models/muse15"
+if not os.path.isdir(_DEFAULT_MODEL_DIR):
+    try:
+        import muse_cfg as _mc
+        _DEFAULT_MODEL_DIR = _mc.TARGET_DIR
+    except Exception:
+        pass
+MODEL_DIR = os.environ.get("MUSE_MODEL_DIR", _DEFAULT_MODEL_DIR)
+TOK_PATH = os.environ.get("SERVE_TOK_PATH", os.path.join(MODEL_DIR, "tokenizer.json"))
+MGD_PATH = os.environ.get("MUSE_MGD_PATH") or os.environ.get("TT_MESH_GRAPH_DESC_PATH") or None
+
+BOS_TOKEN = "<|begin_of_text|>"
+EOS_TOKEN = "<|end_of_text|>"
+EOT_TOKEN = "<|eot|>"
+EOM_TOKEN = "<|eom|>"
+EOS_TOKEN_IDS = {200001, 200008}
+DEFAULT_STOP_STRINGS = (EOS_TOKEN, EOT_TOKEN)
+REASONING_EFFORT_MAP = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
+
+BRIDGE: Optional["MuseServingBridge"] = None
+REQUEST_STOP = threading.Event()
+
+
+def log(msg: str) -> None:
+    print(f"[serve_muse {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def _esc(value) -> str:
+    return (
+        str(value)
+        .replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+    )
+
+
+def _esc_header(value) -> str:
+    return _esc(value).replace("\r", " ").replace("\n", " ")
+
+
+def _esc_attr(value) -> str:
+    return (
+        _esc_header(value)
+        .replace("&", "&amp;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def render_content(content) -> str:
+    if isinstance(content, str):
+        return _esc(content)
+    if content is None:
+        return ""
+    parts = []
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict):
+                ptype = part.get("type", "")
+                if ptype in ("image", "input_image", "image_url"):
+                    parts.append("<|patch|>")
+                elif ptype in ("video", "input_video", "video_url"):
+                    parts.append("<|video|>")
+                elif ptype in ("text", "input_text", "output_text"):
+                    parts.append(_esc(part.get("text", "")))
+                elif "text" in part:
+                    parts.append(_esc(part["text"]))
+            elif isinstance(part, str):
+                parts.append(_esc(part))
+    else:
+        parts.append(_esc(content))
+    return "".join(parts)
+
+
+def _render_atem(tc: dict) -> str:
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+    name = str(fn.get("name", ""))
+    args = fn.get("arguments", {})
+    if isinstance(args, str) and args.strip():
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            args = {}
+    if not isinstance(args, dict):
+        args = {}
+    out = [f'<atem:function_calls>\n<atem:invoke name="{_esc_attr(name)}">\n']
+    for k, v in args.items():
+        if isinstance(v, bool):
+            vs = "true" if v else "false"
+        elif v is None:
+            vs = "null"
+        elif isinstance(v, (dict, list)):
+            vs = _esc(json.dumps(v, ensure_ascii=False))
+        else:
+            vs = _esc(v)
+        out.append(f'<atem:parameter name="{_esc_attr(k)}">{vs}</atem:parameter>\n')
+    out.append("</atem:invoke>\n</atem:function_calls>")
+    return "".join(out)
+
+
+def _render_tool_defs(tools: list) -> str:
+    lines = [
+        "In this environment you have access to a set of tools you can use to answer the user's question.",
+        "",
+        'You can invoke a function by writing a "<atem:function_calls>" block like the following:',
+        "<atem:function_calls>",
+        '<atem:invoke name="$FUNCTION_NAME">',
+        '<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>',
+        "...",
+        "</atem:invoke>",
+        "</atem:function_calls>",
+        "",
+        "// Function schemas",
+    ]
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool, dict) and isinstance(tool.get("function"), dict) else tool
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name", ""))
+        desc = str(fn.get("description", "") or "")
+        params = fn.get("parameters") or {"type": "object", "properties": {}, "additionalProperties": False}
+        if isinstance(params, dict) and "additionalProperties" not in params:
+            params = {**params, "additionalProperties": False}
+        lines.append(
+            f'{{"name": {_esc(json.dumps(name))}, "description": {_esc(json.dumps(desc))}, "parameters": {_esc(json.dumps(params, ensure_ascii=False))}}}'
+        )
+    return "\n".join(lines)
+
+
+def _render_valid_recipients(tools: Optional[list]) -> str:
+    recs = ['"self"', '"commentary"']
+    lines = [
+        "Use the appropriate recipient for each message:",
+        "",
+        '- "self": private reasoning and tool planning.',
+        '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.',
+    ]
+    if tools:
+        first_fn = None
+        for tool in tools:
+            fn = tool.get("function") if isinstance(tool, dict) and isinstance(tool.get("function"), dict) else tool
+            if isinstance(fn, dict) and fn.get("name"):
+                first_fn = str(fn["name"])
+                break
+        if first_fn:
+            recs.append(f'"[func_name] (e.g., {_esc_header(first_fn)})"')
+        lines.append('- "tool" or "[tool name]": the name of the tool to call.')
+    recs.append('"user"')
+    lines.append(
+        '- "user": messages that end the assistant turn, such as a completed response or clarification question '
+        "that waits for the user's reply; do not use for pre-tool updates or partial responses."
+    )
+    lines.append("")
+    lines.append(f"# Valid recipients: {', '.join(recs)}.")
+    return "\n".join(lines)
+
+
+def format_chat_prompt(
+    messages: list,
+    tools: Optional[list] = None,
+    reasoning_effort: str = "xhigh",
+    response_format: Optional[dict] = None,
+    cutoff_date: str = "2026-02-28",
+    add_generation_prompt: bool = True,
+) -> str:
+    """Format OpenAI messages exactly matching Muse-Glimmer-1.5 chat_template.jinja."""
+    if reasoning_effort not in REASONING_EFFORT_MAP:
+        reasoning_effort = "xhigh"
+
+    instructions = None
+    rest = list(messages)
+    if rest and rest[0].get("role") in ("system", "developer"):
+        raw = render_content(rest[0].get("content"))
+        instructions = (
+            raw.replace("Reasoning effort", "Reasoning strength")
+            .replace("Reasoning Effort", "Reasoning Strength")
+            .replace("reasoning effort", "reasoning strength")
+            .replace("REASONING EFFORT", "REASONING STRENGTH")
+        )
+        rest = rest[1:]
+
+    sys_parts = [
+        "You are an open source large language model trained by Meta Superintelligence Labs",
+        f"Knowledge cutoff: {cutoff_date}.",
+    ]
+    if instructions:
+        sys_parts.append(instructions)
+    if tools:
+        sys_parts.append(_render_tool_defs(tools))
+    if (
+        isinstance(response_format, dict)
+        and response_format.get("type") == "json_schema"
+        and isinstance(response_format.get("json_schema"), dict)
+        and isinstance(response_format["json_schema"].get("schema"), dict)
+    ):
+        schema_js = json.dumps(response_format["json_schema"]["schema"], ensure_ascii=False)
+        sys_parts.append(f"In your final response to the user's latest message the output must adhere to the following json schema: {_esc(schema_js)}")
+    if not instructions or "reasoning strength:" not in instructions.lower():
+        sys_parts.append(f"Reasoning strength: {REASONING_EFFORT_MAP[reasoning_effort]}.")
+    sys_parts.append(_render_valid_recipients(tools))
+
+    out = [BOS_TOKEN, "<|start|>system<|message|>", "\n\n".join(sys_parts), EOT_TOKEN]
+
+    for idx, msg in enumerate(rest):
+        role = str(msg.get("role", "user"))
+        is_last = idx == len(rest) - 1
+        end_tok = EOM_TOKEN if (not is_last and str(rest[idx + 1].get("role", "")) == role) else EOT_TOKEN
+        if role in ("system", "developer"):
+            out.extend([f"<|start|>{role}<|message|>", render_content(msg.get("content")), EOT_TOKEN])
+        elif role == "user":
+            out.extend(["<|start|>user<|message|>", render_content(msg.get("content")), EOT_TOKEN])
+        elif role == "tool":
+            tname = msg.get("name") or msg.get("tool_call_id") or "tool"
+            out.extend([
+                f"<|start|>tool {_esc_header(tname)}<|message|><tool_output name=\"{_esc_attr(tname)}\">\n",
+                render_content(msg.get("content")),
+                f"\n</tool_output>{EOT_TOKEN}",
+            ])
+        elif role == "assistant":
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+            if reasoning:
+                out.extend(["<|start|>assistant to=self<|message|>", _esc(reasoning), EOM_TOKEN])
+            body = render_content(msg.get("content"))
+            tcalls = msg.get("tool_calls")
+            if tcalls:
+                if body:
+                    out.extend(["<|start|>assistant to=commentary<|message|>", body, EOM_TOKEN])
+                for ti, tc in enumerate(tcalls):
+                    fn = tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict) else tc
+                    tname = str((fn or {}).get("name", "tool"))
+                    out.extend([
+                        f"<|start|>assistant to={_esc_header(tname)}<|message|>",
+                        _render_atem(tc),
+                        end_tok if ti == len(tcalls) - 1 else EOM_TOKEN,
+                    ])
+            elif body or not reasoning:
+                rec = str(msg.get("recipient") or "user")
+                if rec == "user":
+                    end_turn = True
+                elif rec in ("self", "commentary"):
+                    end_turn = False
+                elif msg.get("end_turn") is not None:
+                    end_turn = bool(msg["end_turn"])
+                else:
+                    end_turn = False
+                out.extend([
+                    f"<|start|>assistant to={_esc_header(rec)}<|message|>",
+                    body,
+                    EOT_TOKEN if end_turn else EOM_TOKEN,
+                ])
+
+    if add_generation_prompt:
+        out.append("<|start|>assistant")
+    return "".join(out)
+
+
+def _normalize_stops(stop) -> List[str]:
+    stops = list(DEFAULT_STOP_STRINGS)
+    if isinstance(stop, str) and stop:
+        stops.append(stop)
+    elif isinstance(stop, list):
+        for s in stop:
+            if isinstance(s, str) and s:
+                stops.append(s)
+    return stops
+
+
+@dataclass
+class _GenRequest:
+    prompt_ids: List[int]
+    max_tokens: int
+    stops: List[str]
+    out_q: queue.Queue = field(default_factory=queue.Queue)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    t_submit: float = field(default_factory=time.perf_counter)
+
+
+@dataclass
+class _ActiveStream:
+    stream_id: int
+    req: _GenRequest
+    generated_ids: List[int] = field(default_factory=list)
+    emitted_text: str = ""
+    prefix_hit_tokens: int = 0
+    prefill_ms: float = 0.0
+    decode_t0: float = 0.0
+    verify_cycles: int = 0
+    accepted_sum: int = 0
+
+
+class MuseServingBridge:
+    """Continuous-batching multi-stream worker (B=1..8) over MuseEngine."""
+
+    def __init__(self) -> None:
+        self.ready = False
+        self.stop_event = threading.Event()
+        self.req_q: queue.Queue = queue.Queue()
+        self.active: Dict[int, _ActiveStream] = {}
+        self.tok: Optional[Tokenizer] = None
+        self.engine = None
+        self.kv_mode = KV_MODE
+        self.nd = MUSE_ND
+        self.max_streams = MAX_STREAMS
+        self.load_s = 0.0
+        self._load_engine()
+
+    def _load_engine(self) -> None:
+        t0 = time.perf_counter()
+        log(f"Loading tokenizer from {TOK_PATH} ...")
+        self.tok = Tokenizer.from_file(TOK_PATH)
+        log(f"Loading MuseDF2Engine (nd={self.nd}, kv_mode={self.kv_mode}, max_streams={self.max_streams}, mgd={MGD_PATH}) ...")
+        from muse_df2_engine import MuseDF2Engine
+
+        self.engine = MuseDF2Engine(
+            nd=self.nd,
+            kv_mode=self.kv_mode,
+            max_streams=self.max_streams,
+            mgd_path=MGD_PATH,
+            fast_ar=True if self.nd == 2 else None,
+            headroom_gb=DRAM_HEADROOM_GB,
+            use_trace=True,
+        )
+        self.load_s = time.perf_counter() - t0
+        self.ready = True
+        log(f"READY in {self.load_s:.1f}s (nd={self.nd}, kv_mode={self.kv_mode}, max_streams={self.max_streams})")
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def submit_generate(self, prompt_ids: List[int], max_tokens: int = 2048, stop=None):
+        req = _GenRequest(prompt_ids=prompt_ids, max_tokens=max_tokens, stops=_normalize_stops(stop))
+        self.req_q.put(req)
+        try:
+            while True:
+                item = req.out_q.get()
+                if item is None:
+                    break
+                yield item
+        finally:
+            req.cancelled.set()
+
+    def _finish_stream(self, st: _ActiveStream, reason: str) -> None:
+        now = time.perf_counter()
+        dec_s = max(1e-6, now - st.decode_t0) if st.decode_t0 > 0 else 1e-6
+        pf_s = max(1e-6, st.prefill_ms / 1000.0)
+        n_pf = len(st.req.prompt_ids)
+        n_gen = len(st.generated_ids)
+        cold_pf = max(0, n_pf - st.prefix_hit_tokens)
+        stats = {
+            "prompt_tokens": n_pf,
+            "completion_tokens": n_gen,
+            "total_tokens": n_pf + n_gen,
+            "prefix_hit_tokens": st.prefix_hit_tokens,
+            "prefill_ms": round(st.prefill_ms, 2),
+            "prefill_tok_s": round(cold_pf / pf_s, 1) if st.prefill_ms > 0 else 0.0,
+            "decode_tok_s": round(n_gen / dec_s, 1) if n_gen > 0 else 0.0,
+            "mean_al": round(st.accepted_sum / max(1, st.verify_cycles), 3),
+            "kv_mode": self.kv_mode,
+        }
+        st.req.out_q.put(("", reason, stats))
+        st.req.out_q.put(None)
+        if hasattr(self.engine, "release_stream"):
+            self.engine.release_stream(st.stream_id)
+        self.active.pop(st.stream_id, None)
+
+    def _emit_delta(self, st: _ActiveStream, new_ids: List[int]) -> Optional[str]:
+        if not new_ids:
+            return None
+        stop_reason = None
+        for tid in new_ids:
+            if len(st.generated_ids) >= st.req.max_tokens:
+                stop_reason = "length"
+                break
+            if tid in EOS_TOKEN_IDS:
+                stop_reason = "stop"
+                break
+            st.generated_ids.append(tid)
+        full_text = self.tok.decode(st.generated_ids, skip_special_tokens=False)
+        for s in st.req.stops:
+            pos = full_text.find(s)
+            if pos >= 0:
+                full_text = full_text[:pos]
+                stop_reason = "stop"
+                break
+        if len(full_text) > len(st.emitted_text):
+            delta = full_text[len(st.emitted_text) :]
+            st.emitted_text = full_text
+            st.req.out_q.put((delta, None, None))
+        return stop_reason
+
+    def _admit_pending(self) -> None:
+        while len(self.active) < self.max_streams:
+            try:
+                req = self.req_q.get_nowait()
+            except queue.Empty:
+                break
+            if req.cancelled.is_set():
+                req.out_q.put(None)
+                continue
+            sid = next(i for i in range(self.max_streams) if i not in self.active)
+            st = _ActiveStream(stream_id=sid, req=req)
+            t_pf0 = time.perf_counter()
+            if hasattr(self.engine, "prefill_stream"):
+                log(f"admit sid={sid} pf_len={len(req.prompt_ids)} max_tok={req.max_tokens} active_before={len(self.active)}")
+                hit, first_tok = self.engine.prefill_stream(sid, req.prompt_ids)
+                log(f"admit sid={sid} done hit={hit} first_tok={first_tok} ms={(time.perf_counter()-t_pf0)*1000:.1f}")
+                st.prefix_hit_tokens = int(hit)
+                st.prefill_ms = (time.perf_counter() - t_pf0) * 1000.0
+                st.decode_t0 = time.perf_counter()
+                self.active[sid] = st
+                if first_tok is not None:
+                    sr = self._emit_delta(st, [int(first_tok)])
+                    if sr is not None:
+                        self._finish_stream(st, sr)
+            else:
+                # Bring-up fallback when batch DF2 hooks are not yet attached to MuseEngine
+                gen_ids = self.engine.generate_greedy_simple(req.prompt_ids, req.max_tokens, self.tok)
+                st.prefill_ms = (time.perf_counter() - t_pf0) * 1000.0
+                st.decode_t0 = t_pf0
+                st.verify_cycles = max(1, len(gen_ids))
+                st.accepted_sum = len(gen_ids)
+                self.active[sid] = st
+                sr = self._emit_delta(st, [int(x) for x in gen_ids])
+                self._finish_stream(st, sr or "length")
+
+    def run_worker_loop(self) -> None:
+        try:
+            while not self.stop_event.is_set():
+                self._admit_pending()
+                if not self.active:
+                    try:
+                        req = self.req_q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    self.req_q.put(req)
+                    continue
+                for sid in list(self.active.keys()):
+                    if self.active[sid].req.cancelled.is_set():
+                        self._finish_stream(self.active[sid], "stop")
+                if not self.active:
+                    continue
+                sids = list(self.active.keys())
+                if getattr(self, "_last_sids", None) != sids:
+                    self._last_sids = list(sids)
+                    log(f"step_batch_df2 sids={sids}")
+                if hasattr(self.engine, "step_batch_df2"):
+                    # Batched DFlash2 draft+verify step across active streams B=1..8
+                    batch_out = self.engine.step_batch_df2(sids)
+                    for sid, accepted_ids in batch_out.items():
+                        st = self.active.get(sid)
+                        if st is None:
+                            continue
+                        st.verify_cycles += 1
+                        st.accepted_sum += len(accepted_ids)
+                        sr = self._emit_delta(st, accepted_ids)
+                        if sr is not None:
+                            self._finish_stream(st, sr)
+                else:
+                    time.sleep(0.01)
+        except BaseException as exc:  # noqa: BLE001
+            log(f"FATAL worker loop exception: {exc!r}")
+            traceback.print_exc()
+            raise
+        finally:
+            self.ready = False
+            for st in list(self.active.values()):
+                self._finish_stream(st, "stop")
+            if self.engine is not None:
+                try:
+                    self.engine.close()
+                except Exception as exc:  # noqa: BLE001
+                    log(f"engine close warning: {exc}")
+
+
+class OpenAIMuseHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: D401
+        return
+
+    def _send_json(self, code: int, obj) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path in ("/health", "/ready"):
+            ok = BRIDGE is not None and BRIDGE.ready
+            payload = {"status": "ok" if ok else "loading", "model": MODEL_ID, "nd": MUSE_ND, "kv_mode": KV_MODE}
+            if ok and BRIDGE.engine is not None and hasattr(BRIDGE.engine, "kv_pool"):
+                try:
+                    ts = BRIDGE.engine.kv_pool.tree.stats()
+                    active_leases = [st.lease for st in getattr(BRIDGE.engine, "streams", {}).values()]
+                    leaked = 0
+                    try:
+                        BRIDGE.engine.kv_pool.tree.check_invariants(active_leases=active_leases)
+                    except Exception:
+                        leaked = -1
+                    payload.update({
+                        "active_streams": len(BRIDGE.active),
+                        "tree_pages": ts["tree_pages"],
+                        "pinned_pages": ts["pinned_pages"],
+                        "free_pages": ts["free_pages"],
+                        "leaked_pages": leaked,
+                    })
+                except Exception:
+                    pass
+            self._send_json(200 if ok else 503, payload)
+            return
+        if path == "/v1/models":
+            self._send_json(200, {"object": "list", "data": [{"id": MODEL_ID, "object": "model"}]})
+            return
+        self._send_json(404, {"error": {"message": f"Unknown path: {path}", "type": "invalid_request_error"}})
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path not in ("/v1/chat/completions", "/v1/completions", "/tokenize"):
+            self._send_json(404, {"error": {"message": f"Unknown path: {path}", "type": "invalid_request_error"}})
+            return
+        if BRIDGE is None or not BRIDGE.ready:
+            self._send_json(503, {"error": {"message": "Model is still loading", "type": "server_error"}})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            req = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"error": {"message": "Invalid JSON", "type": "invalid_request_error"}})
+            return
+        if not isinstance(req, dict):
+            self._send_json(400, {"error": {"message": "Request body must be a JSON object", "type": "invalid_request_error"}})
+            return
+
+        tools = req.get("tools")
+        reasoning_effort = str(req.get("reasoning_effort") or "xhigh")
+        response_format = req.get("response_format")
+
+        if path == "/tokenize":
+            msgs = req.get("messages")
+            if msgs is not None:
+                if not isinstance(msgs, list) or not all(isinstance(m, dict) for m in msgs):
+                    self._send_json(400, {"error": {"message": "messages must be a list of objects", "type": "invalid_request_error", "param": "messages"}})
+                    return
+                prompt_str = format_chat_prompt(msgs, tools=tools, reasoning_effort=reasoning_effort, response_format=response_format)
+            else:
+                prompt_str = str(req.get("prompt", ""))
+            n_tok = len(BRIDGE.tok.encode(prompt_str).ids)
+            self._send_json(200, {"count": n_tok, "tokens": n_tok})
+            return
+
+        temp = req.get("temperature")
+        if temp is not None:
+            if isinstance(temp, bool) or not isinstance(temp, (int, float)):
+                self._send_json(400, {"error": {"message": "temperature must be a finite number", "type": "invalid_request_error", "param": "temperature"}})
+                return
+            temp_f = float(temp)
+            if not math.isfinite(temp_f):
+                self._send_json(400, {"error": {"message": "temperature must be a finite number", "type": "invalid_request_error", "param": "temperature"}})
+                return
+            if temp_f != 0.0:
+                self._send_json(400, {"error": {"message": "temperature must be 0 (greedy only)", "type": "invalid_request_error", "param": "temperature"}})
+                return
+
+        raw_mt = req.get("max_tokens")
+        if raw_mt is None:
+            raw_mt = req.get("max_completion_tokens")
+        if raw_mt is None:
+            max_tokens = 2048
+        elif isinstance(raw_mt, bool) or not isinstance(raw_mt, int) or raw_mt < 1:
+            self._send_json(400, {"error": {"message": "max_tokens must be a positive integer", "type": "invalid_request_error", "param": "max_tokens"}})
+            return
+        else:
+            max_tokens = raw_mt
+
+        stop = req.get("stop")
+        if stop is not None and not isinstance(stop, (str, list)):
+            self._send_json(400, {"error": {"message": "stop must be a string or list of strings", "type": "invalid_request_error", "param": "stop"}})
+            return
+
+        is_chat = "chat" in path
+        stream = bool(req.get("stream", False))
+        req_model = str(req.get("model") or MODEL_ID)
+
+        if is_chat:
+            messages = req.get("messages")
+            if not isinstance(messages, list) or len(messages) == 0 or not all(isinstance(m, dict) for m in messages):
+                self._send_json(400, {"error": {"message": "messages must be a non-empty list of objects", "type": "invalid_request_error", "param": "messages"}})
+                return
+            prompt_str = format_chat_prompt(messages, tools=tools, reasoning_effort=reasoning_effort, response_format=response_format)
+        else:
+            prompt_val = req.get("prompt", "")
+            prompt_str = str(prompt_val[0]) if (isinstance(prompt_val, list) and prompt_val) else str(prompt_val)
+
+        prompt_ids = BRIDGE.tok.encode(prompt_str).ids
+        cid = ("chatcmpl-" if is_chat else "cmpl-") + uuid.uuid4().hex[:16]
+        created = int(time.time())
+
+        if not stream:
+            try:
+                chunks = []
+                fin = "stop"
+                stats = {}
+                for delta, fin_r, st in BRIDGE.submit_generate(prompt_ids=prompt_ids, max_tokens=max_tokens, stop=stop):
+                    if delta:
+                        chunks.append(delta)
+                    if fin_r is not None:
+                        fin = fin_r
+                    if st is not None:
+                        stats = st
+                text = "".join(chunks)
+                usage = {
+                    "prompt_tokens": stats.get("prompt_tokens", len(prompt_ids)),
+                    "completion_tokens": stats.get("completion_tokens", 0),
+                    "total_tokens": stats.get("total_tokens", len(prompt_ids)),
+                }
+                if is_chat:
+                    resp = {
+                        "id": cid, "object": "chat.completion", "created": created, "model": req_model,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": fin}],
+                        "usage": usage, "timings": stats,
+                    }
+                else:
+                    resp = {
+                        "id": cid, "object": "text_completion", "created": created, "model": req_model,
+                        "choices": [{"index": 0, "text": text, "finish_reason": fin}],
+                        "usage": usage, "timings": stats,
+                    }
+                self._send_json(200, resp)
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                self._send_json(500, {"error": {"message": str(e), "type": "server_error"}})
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def sse_send(obj) -> None:
+            self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            if is_chat:
+                sse_send({
+                    "id": cid, "object": "chat.completion.chunk", "created": created, "model": req_model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                })
+            fin = "stop"
+            stats = {}
+            for delta, fin_r, st in BRIDGE.submit_generate(prompt_ids=prompt_ids, max_tokens=max_tokens, stop=stop):
+                if delta:
+                    if is_chat:
+                        sse_send({
+                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": req_model,
+                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                        })
+                    else:
+                        sse_send({
+                            "id": cid, "object": "text_completion", "created": created, "model": req_model,
+                            "choices": [{"index": 0, "text": delta, "finish_reason": None}],
+                        })
+                if fin_r is not None:
+                    fin = fin_r
+                if st is not None:
+                    stats = st
+
+            final_obj = {
+                "id": cid,
+                "object": "chat.completion.chunk" if is_chat else "text_completion",
+                "created": created,
+                "model": req_model,
+                "choices": [{"index": 0, "delta": {} if is_chat else None, "text": "" if not is_chat else None, "finish_reason": fin}],
+                "usage": {
+                    "prompt_tokens": stats.get("prompt_tokens", len(prompt_ids)),
+                    "completion_tokens": stats.get("completion_tokens", 0),
+                    "total_tokens": stats.get("total_tokens", len(prompt_ids)),
+                },
+                "timings": stats,
+            }
+            if is_chat:
+                del final_obj["choices"][0]["text"]
+            else:
+                del final_obj["choices"][0]["delta"]
+            sse_send(final_obj)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            try:
+                sse_send({"error": {"message": str(e), "type": "server_error"}})
+            except Exception:
+                pass
+
+
+def main() -> None:
+    global BRIDGE
+
+    def _on_signal(signum, _frame):
+        log(f"Received signal {signum}, shutting down cleanly...")
+        REQUEST_STOP.set()
+        if BRIDGE is not None:
+            BRIDGE.stop()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    srv = ThreadingHTTPServer((HOST, PORT), OpenAIMuseHandler)
+    srv.daemon_threads = True
+    t_http = threading.Thread(target=srv.serve_forever, name="http-muse15", daemon=True)
+    t_http.start()
+    log(f"HTTP listener bound on http://{HOST}:{PORT} (serving /health=loading until READY)...")
+    try:
+        BRIDGE = MuseServingBridge()
+        if REQUEST_STOP.is_set():
+            BRIDGE.stop()
+        BRIDGE.run_worker_loop()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        print("MOATGATE_CLOSED", flush=True)
+
+
+if __name__ == "__main__":
+    main()

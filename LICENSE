@@ -1,0 +1,44 @@
+Moatgate Personal Use License (v1.0)
+Copyright (c) 2026 Exit the Moat
+
+1. Personal, Non-Commercial Use (Free)
+Permission is hereby granted, free of charge, to any individual to download,
+install, run, and modify this software ("Moatgate") solely for personal,
+private, non-commercial use on hardware owned or directly controlled by that
+individual (such as a home lab, personal workstation, or private research
+evaluation).
+
+2. Commercial & Organizational Use (Contact Required)
+Any use outside personal, non-commercial use is NOT permitted under this
+license without a separate written commercial license from Exit the Moat.
+Restricted uses include, without limitation:
+  (a) use by or on behalf of a business, company, government, or other
+      organization (including internal company servers or employee tooling);
+  (b) offering Moatgate or inference endpoints backed by Moatgate as a
+      hosted, managed, paid, or public service;
+  (c) bundling, reselling, or redistributing Moatgate as part of a commercial
+      product or appliance.
+
+For commercial, business, or hosted-service licensing, please contact Exit the
+Moat via https://moatgate.app or https://github.com/exit-the-moat/moatgate.
+
+3. Redistribution
+You may share unmodified copies of the source code or links to the official
+repository for personal, non-commercial use, provided this license file and
+copyright notice remain intact. You may not remove or alter this license
+notice, nor relicense Moatgate or derivative works under different terms.
+
+4. Third-Party Components & Plugins
+Moatgate relies on third-party open-source dependencies, container base
+images, model weights, and optional plugins, each governed by its own
+license terms. Those third-party licenses remain unchanged and are listed
+under /licenses in distributed container images.
+
+5. No Warranty & Limitation of Liability
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.

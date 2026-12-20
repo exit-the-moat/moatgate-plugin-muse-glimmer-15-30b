@@ -1,0 +1,42 @@
+# moatgate-plugin-muse-glimmer-15-30b
+
+A [Moatgate](https://github.com/exit-the-moat/moatgate) plugin for **Meta Muse-Glimmer-1.5-30B** (NVFP4 target + BF8 DFlash-2 `R=16` drafter, 100% on-card single-trace decode loop, shared 1024-token prefix tree with 39-layer SWA-2048 checkpoints, native `bfloat4_b` global KV + `bfloat8_b` SWA max-VRAM KV pool, dynamic 1M RoPE) on 1 or 2 Tenstorrent Blackhole p150a cards.
+
+## Architecture & Rules
+- **Target weights**: 100% NVFP4 (`bsfp4` E2M1 + E4M3 block scales + `weight_scale_2`) on card — `13.90 GiB` total (`6.96 GiB/card` on 2c), decoded on-the-fly via `UNP_B` direct FP8 `COL4` (`BsDenseMM`, `BsLmhTopK`, `Bs2BfDense`).
+- **DFlash-2 drafter**: `meta-models/Muse-Glimmer-1.5-30B-assistant` (BF16 → `bfloat8_b`, 5 layers, `block_size=16`, Split-K bidirectional SDPA + on-device candidate selector).
+- **100% on-card single-trace loop (`MUSE_ONCARD_LOOP=1`, default ON)**: `MuseEmbedDev` (NVFP4 `embed_tokens` + RoPE on card) + `MuseTopKMerge` (cross-card Ethernet Top-1/Accept + Top-16 merge) + `pack_next_verify_ids` — zero host embed/RoPE/merge round-trips per step, immune to host CPU contention.
+- **Shared tree-based prefix cache (`PagedPrefixTree`)**: 1024-token chained blake2b pages across 13 Global NoPE layers + host-RAM 39-layer SWA-2048 & DF2 ring checkpoints, strict shared-page tail-first eviction (`0` leaked pages).
+
+## Verified Live Silicon Scoreboard (`bf4` Global / `bf8` SWA Default, `MUSE_ONCARD_LOOP=1`, `MUSE_V4_FAST_EXP=1`)
+
+### Quality & NIAH Gates
+| Gate | Result |
+| --- | --- |
+| Native 4-bit Global (`bfloat4_b`) + 8-bit SWA (`bfloat8_b`) (`1c` `8k–128k`) | **28/28 PASS** (`12/12` GSM-12 + `16/16` NIAH `8k–128k`); bit-exact `encode_bf4_face_row` (`max_diff=0.0`) & `MuseVerifyAttnV4(bf4)` `PCC=0.99992` |
+| 8-bit (`bf8`) vs `hybrid` vs `bf16` KV (`1c` `8k–128k`, opt-in) | **84/84 PASS** (`12/12` GSM-12 + `16/16` NIAH `8k–128k` in all 3 modes; flat PCC drift `0.9970–0.9973`) |
+| `2card` (4-link) Certified Gate (`MUSE_V4_FAST_EXP=1`) | **12/12 GSM-12**, **4/4 NIAH-64k**, **16/16 lossless greedy parity** (both `bf4` & `bf8`), **0 leaked KV pages** |
+| Live HTTP/SSE E2E (`serve_muse.py` on `2card`) | **PASS** (`/health`, `/tokenize`, SSE, concurrent `B=4/8` with prefix hits, dynamic shrinking, `MOATGATE_CLOSED`) |
+
+### Prefill (`tok/s`) & Max KV Pool
+| Topology | Baseline | **Final Default (`bf4` Global / `bf8` SWA)** | Speedup | Max KV Pool (`bf4` / `bf8` w/ DF2) |
+| --- | ---: | ---: | ---: | ---: |
+| **1-Card (`1card`)** | `1,123 tok/s` (`8k`) | **`3,021.8 tok/s`** (`8k`) · **`2,578.7 tok/s`** (`64k`) | **`2.69×`** | **~3.0M** / 1.63M tokens |
+| **2-Card (`2card`, 4-link)** | `2,537.3 tok/s` (`8k`) | **`6,323 tok/s`** (`128k` cold `bf4`) · **`5,526–5,599 tok/s`** (`4k–8k`) · **`2,053.3 tok/s`** (`512k` cold real code) | **`2.49×`** | **11.0M (`11.02M`)** / 5.75M tokens |
+
+### DFlash-2 Decode (`tok/s` total & per-stream, 100% on-card single-trace loop)
+| Topology | Benchmark | **Default (`bf4`: G=`bf4`/SWA=`bf8`)** | Opt-in `bf8` | Reference (Qwen 3.8 27B) |
+| --- | --- | ---: | ---: | --- |
+| **1-Card** | `B=1` (`math` / `math-1k` / `prose`) | — | **`132.3` / `139.8` / `84.0 tok/s`** | `75.8 tok/s` (**1.75–1.84×**) |
+| **1-Card** | `CHATS-B4` / `CHATS-B8` (real mix) | — | **`250.9 (62.7 ps)` / `354.2 (44.3 ps)`** | — |
+| **2-Card (4-link)** | `B=1` (`math` / `64k` / `128k`) | **`196.4` / `148.2` / `107.9 tok/s`** | `205.6` / `195.1` / — | — |
+| **2-Card (4-link)** | `CHATS-B4` / `CHATS-B8` / `CHATS-B16` | **`348.9 (87.2 ps)` / `523.0 (65.4 ps)` / `657.4 (41.1 ps)`** | `359.9` / `464.7` / `645.1` | `459.1 tok/s` @ `B=4` (**1.43×**) |
+| **2-Card (4-link)** | `B=8` / `B=16` @ `64k` shared prefix | **`741.5 (92.7 ps)` / `698.0 (43.6 ps)`** | `568.2` / `760.7` | **1.62× vs Qwen 3.8 27B** |
+| **2-Card (4-link)** | `B=8` / `B=16` @ `128k` shared prefix | **`620.1 (77.5 ps)` / `645.4 (40.3 ps)`** (`17.5–19.1×` TTFT) | — | **1.41× vs Qwen 3.8 27B** |
+| **2-Card (4-link)** | `B=16` @ `512k` real code (shared prefix) | **`112.8 (7.0 ps)`** (`153.4×` avg / `233×` steady TTFT, `10.5M` tok still free, `0` leaks) | — | — |
+
+## License
+- **Plugin source code**: Free for **personal, non-commercial use only** under the **Moatgate Personal Use License (v1.0)** — see [LICENSE](LICENSE). Commercial, organizational, or hosted-service use requires a separate written license via [moatgate.app](https://moatgate.app) or [github.com/exit-the-moat/moatgate](https://github.com/exit-the-moat/moatgate).
+- **Model weights** (not bundled): `meta-models/Muse-Glimmer-1.5-30B-NVFP4` and `meta-models/Muse-Glimmer-1.5-30B-assistant` are distributed by Meta Superintelligence Labs under **Apache-2.0** — see [MODEL_LICENCE.md](MODEL_LICENCE.md).
+
+Test in fake mode: `pytest -q tests/fake`.
