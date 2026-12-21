@@ -1,8 +1,8 @@
 schema: 1
 id: muse-glimmer-15-30b
-version: 1.1.0
-display_name: "Muse-Glimmer-1.5-30B (NVFP4 + BF8 DFlash2)"
-summary: "30B dense hybrid attention (39 SWA-2048 + 13 Global NoPE, NVFP4 target + BF8 DFlash2 R=16 drafter, 100% on-card single-trace loop, shared 1024-tok prefix tree, 1x or 2x p150a)"
+version: 1.2.0
+display_name: "Muse-Glimmer-1.5-30B (NVFP4 + BF8 DFlash2 + 1M Lightning Indexer)"
+summary: "30B dense hybrid attention (39 SWA-2048 + 13 Global NoPE, NVFP4 target + BF8 DFlash2 R=16 drafter, 100% on-card single-trace loop with bounded LRU trace cache, shared 1024-tok prefix tree, opt-in 1M BSFP4 Lightning Indexer & O(L) Sparse Prefill, 1x or 2x p150a)"
 modality: chat
 api: [POST /v1/chat/completions, POST /v1/messages]
 model_names: [muse-glimmer-15-30b]
@@ -32,6 +32,13 @@ topologies:
       MUSE_ONCARD_LOOP: "1"
       MUSE_V4_FAST_EXP: "1"
       MUSE_MAX_STREAMS: "16"
+      MUSE_MAX_ONCARD_TRACES: "8"
+      MUSE_LIGHTNING_INDEXER: "0"
+      MUSE_SPARSE_PREFILL: "0"
+      MUSE_INDEXER_ADAPTIVE_K: "1"
+      MUSE_INDEXER_TOPK: "128"
+      MUSE_INDEXER_TOPK_LONG: "256"
+      MUSE_INDEXER_LONG_CTX: "196608"
       SERVE_MAX_CTX: auto
       SERVE_DRAM_HEADROOM_GB: "3.5"
       OMP_NUM_THREADS: "2"
@@ -54,6 +61,13 @@ topologies:
       MUSE_ONCARD_LOOP: "1"
       MUSE_V4_FAST_EXP: "1"
       MUSE_MAX_STREAMS: "8"
+      MUSE_MAX_ONCARD_TRACES: "8"
+      MUSE_LIGHTNING_INDEXER: "0"
+      MUSE_SPARSE_PREFILL: "0"
+      MUSE_INDEXER_ADAPTIVE_K: "1"
+      MUSE_INDEXER_TOPK: "128"
+      MUSE_INDEXER_TOPK_LONG: "256"
+      MUSE_INDEXER_LONG_CTX: "196608"
       SERVE_MAX_CTX: auto
       SERVE_DRAM_HEADROOM_GB: "3.5"
       OMP_NUM_THREADS: "2"
@@ -97,5 +111,6 @@ permissions:
   writes: [cache]
 cache_gb: {1card: 18, 2card: 18}
 facts:
-  - {fact: "2-card TP2 (2-cable 4-link, NVFP4 target + BF8 DFlash2, default bf4 global / bf8 SWA KV 11.0M [11.02M] pool, dynamic 1M RoPE, 100% on-card single-trace loop): 28/28 1-card quality (16/16 NIAH 8k-128k + 12/12 GSM-12), 16/16 lossless greedy parity, 0 leaked pages; B=1 196.4 tok/s math / 148.2 tok/s @ 64k / 107.9 tok/s @ 128k; CHATS-B8 523.0 agg (65.4 ps), CHATS-B16 657.4 agg (41.1 ps), B8-64k 741.5 agg (92.7 ps), B8-128k 620.1 agg (77.5 ps), B16-128k 645.4 agg (40.3 ps), B16-512k real code 112.8 agg (7.0 ps, 153.4x avg / 233x steady TTFT, 10.5M tok free); SP2 cold prefill up to 6,323 tok/s (128k) / 2,053.3 tok/s (512k real code), 17.5-19.1x TTFT on 128k shared prefix hit.", source: "2x p150a live silicon & HTTP/SSE E2E"}
+  - {fact: "2-card TP2 (2-cable 4-link, NVFP4 target + BF8 DFlash2, default bf4 global / bf8 SWA KV 11.0M [11.02M] pool, dynamic 1M RoPE, 100% on-card single-trace loop w/ bounded LRU trace cache): 28/28 1-card quality (16/16 NIAH 8k-128k + 12/12 GSM-12), 16/16 lossless greedy parity, 0 leaked pages; B=1 196.4 tok/s math / 148.2 tok/s @ 64k / 107.9 tok/s @ 128k; CHATS-B8 523.0 agg (65.4 ps), CHATS-B16 657.4 agg (41.1 ps), B8-64k 741.5 agg (92.7 ps), B8-128k 620.1 agg (77.5 ps), B16-128k 645.4 agg (40.3 ps), B16-512k real code 112.8 agg (7.0 ps, 153.4x avg / 233x steady TTFT, 10.5M tok free); SP2 cold prefill up to 6,323 tok/s (128k) / 2,053.3 tok/s (512k real code), 17.5-19.1x TTFT on 128k shared prefix hit.", source: "2x p150a live silicon & HTTP/SSE E2E"}
+  - {fact: "2-card TP2 opt-in 1M BSFP4 Lightning Indexer (60.96 MiB/card, 55.25 MiB 1M bfloat8_b keystore, adaptive top_k=128 <192k / 256 >=192k, O(L) Sparse Prefill): 16/16 (100%) 4-needle NIAH across 128k-1M (beating 3/4 Dense at 1M using 1.56% of KV), 3/3 Code-QA at 128k-256k (+20% DFlash2 AL); flat cold prefill 4,213.5 tok/s (128k) -> 4,151.0 (256k) -> 4,100.2 (512k) -> 4,066.8 tok/s (1M, 2.61x vs 1,560.6 Dense); 1M multi-stream decode B=4 220.2 agg / 55.1 ps (2.33x), B=8 247.0 agg / 30.9 ps (3.60x vs 68.6 Dense), B=16 328.5-343.4 agg / 20.5-21.5 ps @ k128 (3.39-3.48x) & 291.5 agg / 18.2 ps @ k256 (3.01x vs 96.9-98.8 Dense); 0 KV leaks across 847+ requests.", source: "2x p150a live silicon 128k-1M benchmark"}
   - {fact: "1-card TP1 (NVFP4 target + BF8 DFlash2, bf4 global / bf8 SWA KV 3.0M pool; bf8 opt-in 1.63M pool, 100% on-card single-trace loop): GSM-12 12/12, NIAH 8k-128k 16/16 (both bf4 and bf8), 16/16 lossless parity; bf8 B=1 132.3 tok/s math / 139.8 tok/s math-1k / 84.0 tok/s prose, CHATS-B4 250.9 agg (62.7 ps), CHATS-B8 354.2 agg (44.3 ps); prefill 3,021.8 tok/s (8k) / 2,578.7 tok/s (64k).", source: "1x p150a live silicon benchmark"}

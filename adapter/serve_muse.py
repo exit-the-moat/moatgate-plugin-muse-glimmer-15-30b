@@ -48,6 +48,13 @@ KV_MODE = os.environ.get("MUSE_KV_MODE", "bf4")
 MAX_STREAMS = max(1, min(16, int(os.environ.get("MUSE_MAX_STREAMS", "8"))))
 DRAM_HEADROOM_GB = float(os.environ.get("SERVE_DRAM_HEADROOM_GB", "4.0"))
 SERVE_WARMUP = os.environ.get("MUSE_SERVE_WARMUP", "1").strip().lower() not in ("0", "false", "no", "off")
+LIGHTNING_INDEXER = os.environ.get("MUSE_LIGHTNING_INDEXER", "0").strip().lower() in ("1", "true", "yes", "on")
+SPARSE_PREFILL = os.environ.get("MUSE_SPARSE_PREFILL", "0").strip().lower() in ("1", "true", "yes", "on")
+INDEXER_DIR = os.environ.get("MUSE_INDEXER_DIR") or None
+INDEXER_TOPK = int(os.environ.get("MUSE_INDEXER_TOPK", "128"))
+INDEXER_MIN_CTX = int(os.environ.get("MUSE_INDEXER_MIN_CTX", "16384"))
+INDEXER_REFRESH = max(1, int(os.environ.get("MUSE_INDEXER_REFRESH", "1")))
+MAX_ONCARD_TRACES = max(2, int(os.environ.get("MUSE_MAX_ONCARD_TRACES", "8")))
 _DEFAULT_MODEL_DIR = "/models/muse15"
 if not os.path.isdir(_DEFAULT_MODEL_DIR):
     try:
@@ -720,12 +727,24 @@ class MuseServingBridge:
             eng_kw["cache_dir"] = CACHE_DIR
         if DF2_DIR:
             eng_kw["df2_ckpt_path"] = DF2_DIR
+        if LIGHTNING_INDEXER:
+            eng_kw["use_lightning_indexer"] = True
+            eng_kw["sparse_prefill"] = SPARSE_PREFILL
+            eng_kw["indexer_top_k"] = INDEXER_TOPK
+            eng_kw["indexer_min_ctx"] = INDEXER_MIN_CTX
+            eng_kw["indexer_refresh_every"] = INDEXER_REFRESH
+            if INDEXER_DIR:
+                eng_kw["indexer_dir"] = INDEXER_DIR
         self.engine = MuseDF2Engine(**eng_kw)
         if SERVE_WARMUP:
             self._warmup_engine()
         self.load_s = time.perf_counter() - t0
         self.ready = True
-        log(f"READY in {self.load_s:.1f}s (nd={self.nd}, kv_mode={self.kv_mode}, max_streams={self.max_streams})")
+        idx_on = getattr(self.engine, "lightning_indexer", None) is not None
+        log(
+            f"READY in {self.load_s:.1f}s (nd={self.nd}, kv_mode={self.kv_mode}, "
+            f"max_streams={self.max_streams}, lightning_indexer={idx_on}, sparse_prefill={SPARSE_PREFILL and idx_on})"
+        )
 
     def _warmup_engine(self) -> None:
         """Pre-warm B=1 eager + trace capture before READY so the first user request hits traced decode."""
@@ -784,6 +803,10 @@ class MuseServingBridge:
             "decode_tok_s": round(n_gen / dec_s, 1) if n_gen > 0 else 0.0,
             "mean_al": round(st.accepted_sum / max(1, st.verify_cycles), 3),
             "kv_mode": self.kv_mode,
+            "lightning_indexer": bool(
+                getattr(self.engine, "lightning_indexer", None) is not None
+                and getattr(self.engine.lightning_indexer, "enabled", False)
+            ),
         }
         st.req.out_q.put(("", reason, stats))
         st.req.out_q.put(None)
@@ -923,7 +946,10 @@ class OpenAIMuseHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
@@ -945,7 +971,24 @@ class OpenAIMuseHandler(BaseHTTPRequestHandler):
                         "pinned_pages": ts["pinned_pages"],
                         "free_pages": ts["free_pages"],
                         "leaked_pages": leaked,
+                        "max_oncard_traces": getattr(BRIDGE.engine, "_max_oncard_traces", MAX_ONCARD_TRACES),
                     })
+                    li = getattr(BRIDGE.engine, "lightning_indexer", None)
+                    if li is not None:
+                        payload["lightning_indexer"] = {
+                            "enabled": bool(getattr(li, "enabled", False)),
+                            "sparse_prefill": bool(getattr(li, "sparse_prefill", False)),
+                            "adaptive_top_k": bool(getattr(li, "adaptive_top_k", False)),
+                            "top_k": int(getattr(li, "top_k", INDEXER_TOPK)),
+                            "top_k_long": int(getattr(li, "top_k_long", 256)),
+                            "long_ctx_threshold": int(getattr(li, "long_ctx_threshold", 196608)),
+                            "refresh_every": int(getattr(li, "refresh_every", INDEXER_REFRESH)),
+                            "bsfp4_mib": float(getattr(li, "meta", {}).get("total_bsfp4_mib", 0.0)),
+                            "score_calls": int(getattr(li, "stats", {}).get("score_calls", 0)),
+                            "prefill_sparse_calls": int(getattr(li, "stats", {}).get("prefill_sparse_calls", 0)),
+                        }
+                    else:
+                        payload["lightning_indexer"] = {"enabled": False}
                 except Exception:
                     pass
             self._send_json(200 if ok else 503, payload)

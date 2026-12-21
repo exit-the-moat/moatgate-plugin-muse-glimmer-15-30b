@@ -120,16 +120,29 @@ else
 fi
 MAX_CTX="${SERVE_MAX_CTX:-auto}"
 DRAM_HEADROOM_GB="${SERVE_DRAM_HEADROOM_GB:-3.5}"
+MAX_ONCARD_TRACES="${MUSE_MAX_ONCARD_TRACES:-8}"
+LIGHTNING_INDEXER="${MUSE_LIGHTNING_INDEXER:-0}"
+SPARSE_PREFILL="${MUSE_SPARSE_PREFILL:-0}"
+INDEXER_ADAPTIVE_K="${MUSE_INDEXER_ADAPTIVE_K:-1}"
+INDEXER_TOPK="${MUSE_INDEXER_TOPK:-128}"
+INDEXER_TOPK_LONG="${MUSE_INDEXER_TOPK_LONG:-256}"
+INDEXER_LONG_CTX="${MUSE_INDEXER_LONG_CTX:-196608}"
+INDEXER_MIN_CTX="${MUSE_INDEXER_MIN_CTX:-16384}"
+INDEXER_REFRESH="${MUSE_INDEXER_REFRESH:-1}"
+SPARSE_PREFILL_GROUP="${MUSE_SPARSE_PREFILL_GROUP:-1}"
 
-# Resolve Target NVFP4 & Assistant BF16 model directories strictly from MOATGATE_MODEL_PATHS first.
+# Resolve Target NVFP4, Assistant BF16, and optional Lightning Indexer NVFP4 directories from MOATGATE_MODEL_PATHS first.
 TARGET_DIR=""
 DF2_DIR=""
+INDEXER_DIR="${MUSE_INDEXER_DIR:-}"
 if [[ -n "${MOATGATE_MODEL_PATHS:-}" ]]; then
   IFS=':' read -r -a MPATHS <<< "$MOATGATE_MODEL_PATHS"
   for p in "${MPATHS[@]}"; do
     [[ -d "$p" ]] || continue
     low="${p,,}"
-    if [[ "$low" == *"assistant"* || "$low" == *"dflash"* ]]; then
+    if [[ -f "$p/lightning_indexer_nvfp4.safetensors" || "$low" == *"lightning_indexer"* || "$low" == *"lightning-indexer"* ]]; then
+      INDEXER_DIR="$p"
+    elif [[ "$low" == *"assistant"* || "$low" == *"dflash"* ]]; then
       DF2_DIR="$p"
     elif [[ -f "$p/config.json" ]]; then
       TARGET_DIR="$p"
@@ -174,6 +187,9 @@ if [[ -d /mnt/nvme/muse15-cache ]]; then
 fi
 CACHE_DIR="${MUSE_CACHE_DIR:-${MOATGATE_CACHE_DIR:-${DEFAULT_CACHE_DIR}}}"
 mkdir -p "$CACHE_DIR"
+if [[ -z "$INDEXER_DIR" && -f "${CACHE_DIR}/lightning_indexer_nvfp4/lightning_indexer_nvfp4.safetensors" ]]; then
+  INDEXER_DIR="${CACHE_DIR}/lightning_indexer_nvfp4"
+fi
 
 PY_INNER="
 import os, signal, sys
@@ -252,6 +268,19 @@ if [[ "$IN_CONTAINER" -eq 1 ]]; then
   export MUSE_ONCARD_LOOP="${ONCARD_LOOP}"
   export MUSE_V4_FAST_EXP="${FAST_EXP}"
   export MUSE_MAX_STREAMS="${MAX_STREAMS}"
+  export MUSE_MAX_ONCARD_TRACES="${MAX_ONCARD_TRACES}"
+  export MUSE_LIGHTNING_INDEXER="${LIGHTNING_INDEXER}"
+  export MUSE_SPARSE_PREFILL="${SPARSE_PREFILL}"
+  export MUSE_INDEXER_ADAPTIVE_K="${INDEXER_ADAPTIVE_K}"
+  export MUSE_INDEXER_TOPK="${INDEXER_TOPK}"
+  export MUSE_INDEXER_TOPK_LONG="${INDEXER_TOPK_LONG}"
+  export MUSE_INDEXER_LONG_CTX="${INDEXER_LONG_CTX}"
+  export MUSE_INDEXER_MIN_CTX="${INDEXER_MIN_CTX}"
+  export MUSE_INDEXER_REFRESH="${INDEXER_REFRESH}"
+  export MUSE_SPARSE_PREFILL_GROUP="${SPARSE_PREFILL_GROUP}"
+  if [[ -n "$INDEXER_DIR" && -d "$INDEXER_DIR" ]]; then
+    export MUSE_INDEXER_DIR="${INDEXER_DIR}"
+  fi
   if [[ -n "$MGD_PATH" ]]; then
     export MUSE_MGD_PATH="$MGD_PATH"
     export TT_MESH_GRAPH_DESC_PATH="$MGD_PATH"
@@ -348,6 +377,9 @@ if [[ -n "$MGD_PATH" && -f "$MGD_PATH" ]]; then
   MGD_CONT="/opt/muse15/$(basename "$MGD_PATH")"
   EXTRA_POD_ARGS+=(-v "${MGD_PATH}:${MGD_CONT}:ro" -e "MUSE_MGD_PATH=${MGD_CONT}" -e "TT_MESH_GRAPH_DESC_PATH=${MGD_CONT}")
 fi
+if [[ -n "$INDEXER_DIR" && -d "$INDEXER_DIR" ]]; then
+  EXTRA_POD_ARGS+=(-v "${INDEXER_DIR}:/models/muse15_indexer:ro" -e "MUSE_INDEXER_DIR=/models/muse15_indexer")
+fi
 
 podman run --rm --name "$CNAME" --network=host \
   --ulimit memlock=-1:-1 --device /dev/tenstorrent --security-opt=label=disable --ipc=host \
@@ -370,6 +402,16 @@ podman run --rm --name "$CNAME" --network=host \
   -e "MUSE_ONCARD_LOOP=${ONCARD_LOOP}" \
   -e "MUSE_V4_FAST_EXP=${FAST_EXP}" \
   -e "MUSE_MAX_STREAMS=${MAX_STREAMS}" \
+  -e "MUSE_MAX_ONCARD_TRACES=${MAX_ONCARD_TRACES}" \
+  -e "MUSE_LIGHTNING_INDEXER=${LIGHTNING_INDEXER}" \
+  -e "MUSE_SPARSE_PREFILL=${SPARSE_PREFILL}" \
+  -e "MUSE_INDEXER_ADAPTIVE_K=${INDEXER_ADAPTIVE_K}" \
+  -e "MUSE_INDEXER_TOPK=${INDEXER_TOPK}" \
+  -e "MUSE_INDEXER_TOPK_LONG=${INDEXER_TOPK_LONG}" \
+  -e "MUSE_INDEXER_LONG_CTX=${INDEXER_LONG_CTX}" \
+  -e "MUSE_INDEXER_MIN_CTX=${INDEXER_MIN_CTX}" \
+  -e "MUSE_INDEXER_REFRESH=${INDEXER_REFRESH}" \
+  -e "MUSE_SPARSE_PREFILL_GROUP=${SPARSE_PREFILL_GROUP}" \
   -e "SERVE_MODEL_ID=muse-glimmer-15-30b" \
   -e "SERVE_TOK_PATH=/models/muse15/tokenizer.json" \
   -e "SERVE_CHAT_TEMPLATE=/models/muse15/chat_template.jinja" \

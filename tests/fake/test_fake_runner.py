@@ -13,8 +13,14 @@ def test_manifest_valid():
     assert m.topology("2card").env["MUSE_KV_MODE"] == "bf4"
     assert m.topology("2card").env["MUSE_ONCARD_LOOP"] == "1"
     assert m.topology("2card").env["MUSE_V4_FAST_EXP"] == "1"
+    assert m.topology("2card").env["MUSE_MAX_ONCARD_TRACES"] == "8"
+    assert m.topology("2card").env["MUSE_LIGHTNING_INDEXER"] == "0"
+    assert m.topology("2card").env["MUSE_SPARSE_PREFILL"] == "0"
+    assert m.topology("2card").env["MUSE_INDEXER_ADAPTIVE_K"] == "1"
+    assert m.topology("2card").env["MUSE_INDEXER_LONG_CTX"] == "196608"
     assert m.topology("2card").env["SERVE_MAX_CTX"] == "auto"
     assert m.topology("1card").env["MUSE_KV_MODE"] == "bf4"
+    assert m.topology("1card").env["MUSE_MAX_ONCARD_TRACES"] == "8"
 
 
 def test_chat_greedy_and_tokenize(runner):

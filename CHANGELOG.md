@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0 — 2026-12-21
+- Added **bounded LRU on-card trace eviction (`MUSE_MAX_ONCARD_TRACES=8`, default ON)** to prevent trace-pool exhaustion during 24/7 mixed-depth (`16k–1M`) / mixed-batch (`B=1..16`) serving.
+- Added **opt-in `1M` `BSFP4` Lightning Indexer & `O(L)` Sparse Prefill** (`MUSE_LIGHTNING_INDEXER=0` & `MUSE_SPARSE_PREFILL=0` default OFF):
+  - Loads bit-exact NVFP4 → `BSFP4` per-layer Lightning Indexer weights (`60.96 MiB/card`, `55.25 MiB` zero-copy `bfloat8_b` 1M keystore mirrored with `PagedPrefixTree`) with read-only container cache support (`MUSE_INDEXER_DIR` auto-discovered from `MOATGATE_MODEL_PATHS`).
+  - Adaptive `top_k` (`MUSE_INDEXER_ADAPTIVE_K=1`: `k=128` `< 192k`, `k=256` `>= 192k`) achieves **`16/16` (`100%`) 4-needle NIAH across `128k–1M`** (beating `3/4` Dense Decode at `1M` while reading only `1.56%` of KV) and **`3/3` Code-QA** (`+20%` DFlash-2 `AL`).
+  - Flattens `128k → 1M` cold prefill to **`4,213.5 → 4,066.8 tok/s`** (**`2.61×`** vs `1,560.6` Dense at `1M`) and boosts `1M` multi-stream decode to **`247.0 agg / 30.9 ps tok/s`** (`B=8`, **`3.60×`**) and **`328.5 agg / 20.5 ps tok/s`** (`B=16 k128`, **`3.39×`**) / **`291.5 agg / 18.2 ps tok/s`** (`B=16 k256`, **`3.01×`**).
+  - Exposes `lightning_indexer` configuration/counters and `max_oncard_traces` in `/health` and `lightning_indexer` boolean in per-request `timings`.
+
 ## 1.1.0 — 2026-12-19
 - Promoted **native `bfloat4_b` global KV + `bfloat8_b` SWA (`MUSE_KV_MODE=bf4`)** as the default KV mode (`bf8` remains opt-in):
   - **28/28 1-card quality gate** (`16/16` NIAH `8k–128k` + `12/12` GSM-12), bit-exact `encode_bf4_face_row` (`0.0` max diff), `MuseVerifyAttnV4(bf4)` `PCC=0.99992`, `16/16` lossless greedy parity on `2card`.
