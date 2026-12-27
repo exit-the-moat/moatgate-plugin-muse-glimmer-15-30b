@@ -67,6 +67,33 @@ Restricted uses include, without limitation:
 For commercial, business, or hosted-service licensing, please contact Exit the
 Moat via https://moatgate.app or https://github.com/exit-the-moat/moatgate.
 
+2a. Patreon Beta Commercial Exception (Temporary, While Subscribed)
+Subject strictly to Section 0 above (which continues to override all other
+provisions), during Moatgate's beta period an active paid member of the Exit
+the Moat Patreon (https://www.patreon.com/Exitthemoat) is granted a limited,
+non-exclusive, non-transferable, revocable commercial license to run Moatgate
+for internal commercial use up to the card count included in their active tier:
+  - Moat Watcher (€3/month):    1 card
+  - Bridge Builder (€8/month):  up to 2 cards
+  - Ladder Climber (€20/month): up to 4 cards
+
+This beta exception:
+  (a) is valid ONLY while Moatgate remains in beta AND the member's paid
+      Patreon membership remains active (it is NOT a perpetual license and
+      terminates automatically upon cancellation or non-payment);
+  (b) is provided with NO SLA and no warranty (see Section 5);
+  (c) may change when Moatgate exits beta (planned post-beta commercial target:
+      €99 per card per year);
+  (d) covers Moatgate ONLY and does NOT override any upstream model license
+      (for example, Fish Audio Drama 3 forbids hosted TTS without a separate
+      license from Fish Audio) or any third-party component license;
+  (e) does NOT grant rights to redistribute, resell, or offer Moatgate as a
+      competing hosted/managed service without a separate written agreement.
+
+For 8+ cards, B2B VAT invoices, Pathfinder/Galaxy deployments, hosted services,
+or custom terms, please contact Exit the Moat via https://moatgate.app or
+https://github.com/exit-the-moat/moatgate.
+
 3. Redistribution
 Subject to Section 0 above, you may share unmodified copies of the source code
 or links to the official repository for personal, non-commercial use, provided
