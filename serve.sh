@@ -216,7 +216,7 @@ print('muse-glimmer-15-30b: mesh closed', flush=True)
 
 # ------------------------------------------------------------------ In-container native path
 if [[ "$IN_CONTAINER" -eq 1 ]]; then
-  CODE_DIR="${MUSE_CODE_DIR:-/opt/muse15}"
+  CODE_DIR="${MUSE_CODE_DIR:-${SCRIPT_DIR}/engine}"
   TT_HOME="${TT_METAL_HOME:-/home/container_app_user/tt-metal}"
 
   CHILD_PID=""
@@ -314,7 +314,7 @@ if [[ "$IN_CONTAINER" -eq 1 ]]; then
 fi
 
 # ------------------------------------------------------------------ Host bare-metal sibling podman path
-CODE_HOST="${MUSE_CODE_DIR:-/opt/muse15}"
+CODE_HOST="${MUSE_CODE_DIR:-${SCRIPT_DIR}/engine}"
 TT_HOME_HOST="${TT_METAL_HOME:-/home/container_app_user/tt-metal}"
 ACQUIRED_LOCKS=()
 POD_PID=""
