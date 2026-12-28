@@ -375,3 +375,297 @@ def test_startup_warmup_and_contiguous_slot_compaction(monkeypatch):
     assert ("move", 2, 0) in calls
     assert sorted(br.active.keys()) == [0, 1]
     assert br.active[0].stream_id == 0 and br.active[1].stream_id == 1
+
+
+# --------------------------------------------------------------------------------------------- tool calls
+# Muse-Glimmer-1.5 tool-call format (chat_template.jinja + tokenizer_config.json response_template):
+#   <|start|>assistant to=<fn name><|message|><atem:function_calls>\n<atem:invoke name="<fn name>">\n
+#   <atem:parameter name="k">v</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>
+# (parallel calls: consecutive messages separated by <|eom|>; tool results: <|start|>tool <fn name><|message|>
+#  <tool_output name="<fn name>">\n...\n</tool_output><|eot|>).
+
+_TC_TOOLS = [
+    {"type": "function", "function": {"name": "Read", "description": "Read a file", "parameters": {
+        "type": "object", "properties": {"file_path": {"type": "string"}, "limit": {"type": "number"},
+                                         "offset": {"type": "integer"}}, "required": ["file_path"]}}},
+    {"type": "function", "function": {"name": "Configure", "description": "typed params", "parameters": {
+        "type": "object", "properties": {"label": {"type": "string"}, "count": {"type": "integer"},
+                                         "ratio": {"type": "number"}, "enabled": {"type": "boolean"},
+                                         "extra": {"type": ["object", "null"]}, "tags": {"type": "array"},
+                                         "note": {"type": "string"}, "free": {}}}}},
+    {"type": "function", "function": {"name": "Bash", "description": "Run a command", "parameters": {
+        "type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+]
+
+_TC_READ = ('<atem:function_calls>\n<atem:invoke name="Read">\n'
+            '<atem:parameter name="file_path">README.md</atem:parameter>\n'
+            '</atem:invoke>\n</atem:function_calls>')
+
+
+def _tc_load(monkeypatch, name):
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    stub_tok = types.ModuleType("tokenizers")
+    stub_tok.Tokenizer = object
+    monkeypatch.setitem(sys.modules, "tokenizers", stub_tok)
+    adapter_path = Path(__file__).resolve().parents[2] / "adapter" / "serve_muse.py"
+    spec = importlib.util.spec_from_file_location(name, adapter_path)
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, mod)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _tc_bridge(deltas, state=None):
+    import types
+
+    class _Bridge:
+        ready = True
+        tok = types.SimpleNamespace(encode=lambda text: types.SimpleNamespace(ids=list(range(max(1, len(text.split()))))))
+
+        def submit_generate(self, prompt_ids, max_tokens=2048, stop=None):
+            if state is not None:
+                state["prompt_ids"] = len(prompt_ids)
+            try:
+                for d in deltas:
+                    if state is not None:
+                        state["sent"] = state.get("sent", 0) + 1
+                    yield (d, None, None)
+                yield ("", "stop", {"prompt_tokens": 10, "completion_tokens": 7, "total_tokens": 17})
+            finally:
+                if state is not None:
+                    state["closed"] = True
+
+    return _Bridge()
+
+
+def _tc_post(mod, payload, stream=False):
+    import io
+    import json
+
+    raw = json.dumps({**payload, "stream": stream}).encode()
+    h = mod.OpenAIMuseHandler.__new__(mod.OpenAIMuseHandler)
+    h.path = "/v1/chat/completions"
+    h.headers = {"Content-Length": str(len(raw))}
+    h.rfile = io.BytesIO(raw)
+    if not stream:
+        resp = {}
+        h._send_json = lambda code, obj: resp.update(code=code, body=obj)
+        h.do_POST()
+        assert resp["code"] == 200, resp
+        return resp["body"]
+    h.wfile = io.BytesIO()
+    h.send_response = lambda code: None
+    h.send_header = lambda k, v: None
+    h.end_headers = lambda: None
+    h.do_POST()
+    return [json.loads(x[6:]) for x in h.wfile.getvalue().decode("utf-8").splitlines()
+            if x.startswith("data: ") and x != "data: [DONE]"]
+
+
+def _tc_req(content="Use the Read tool to open README.md"):
+    return {"messages": [{"role": "user", "content": content}], "tools": _TC_TOOLS, "temperature": 0}
+
+
+def _tc_split(text, sizes=(1, 2, 3, 5, 7, 11)):
+    out, i, k = [], 0, 0
+    while i < len(text):
+        n = sizes[k % len(sizes)]
+        out.append(text[i:i + n])
+        i += n
+        k += 1
+    return out
+
+
+def _tc_stream_summary(events):
+    import json
+
+    reasoning = "".join(e["choices"][0]["delta"].get("reasoning_content", "") for e in events if e.get("choices"))
+    content = "".join(e["choices"][0]["delta"].get("content", "") or "" for e in events if e.get("choices"))
+    calls = {}
+    order = []
+    for pos, e in enumerate(events):
+        for tc in (e.get("choices") or [{}])[0].get("delta", {}).get("tool_calls", []) or []:
+            c = calls.setdefault(tc["index"], {"id": None, "name": "", "arguments": ""})
+            c["id"] = tc.get("id") or c["id"]
+            c["name"] += tc.get("function", {}).get("name") or ""
+            c["arguments"] += tc.get("function", {}).get("arguments") or ""
+            order.append(pos)
+    parsed = [{"id": c["id"], "name": c["name"], "arguments": json.loads(c["arguments"])} for _, c in sorted(calls.items())]
+    return reasoning, content, parsed, order
+
+
+def test_tool_call_non_streaming(monkeypatch):
+    import json
+
+    mod = _tc_load(monkeypatch, "serve_muse_tc_ns")
+    # The bridge truncates at the <|eot|> stop string, so the call body ends without the end marker.
+    monkeypatch.setattr(mod, "BRIDGE", _tc_bridge([" to=Read<|message|>" + _TC_READ]))
+    body = _tc_post(mod, _tc_req())
+    ch = body["choices"][0]
+    assert ch["finish_reason"] == "tool_calls"
+    msg = ch["message"]
+    assert msg["content"] is None and "reasoning_content" not in msg
+    assert len(msg["tool_calls"]) == 1
+    tc = msg["tool_calls"][0]
+    assert tc["type"] == "function" and tc["id"].startswith("call_")
+    assert tc["function"]["name"] == "Read"
+    assert isinstance(tc["function"]["arguments"], str)
+    assert json.loads(tc["function"]["arguments"]) == {"file_path": "README.md"}
+    # Explicit <|eot|> end marker in the text is handled the same way (and ends the turn).
+    monkeypatch.setattr(mod, "BRIDGE", _tc_bridge([" to=Read<|message|>" + _TC_READ + "<|eot|>"]))
+    msg2 = _tc_post(mod, _tc_req())["choices"][0]["message"]
+    assert json.loads(msg2["tool_calls"][0]["function"]["arguments"]) == {"file_path": "README.md"}
+    # A plain answer without tools still returns content and finish_reason stop.
+    monkeypatch.setattr(mod, "BRIDGE", _tc_bridge([" to=user<|message|>Hello."]))
+    body3 = _tc_post(mod, _tc_req("hi"))
+    assert body3["choices"][0]["finish_reason"] == "stop"
+    assert body3["choices"][0]["message"] == {"role": "assistant", "content": "Hello."}
+
+
+def test_tool_call_streaming_awkward_chunks(monkeypatch):
+    mod = _tc_load(monkeypatch, "serve_muse_tc_st")
+    full = (" to=self<|message|>The user wants README.md read.<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Opening README.md now.<|eom|>"
+            "<|start|>assistant to=Read<|message|>" + _TC_READ)
+    forbidden = ("<|", "|>", "atem:", "to=")
+    for sizes in ((1,), (2, 3), (1, 2, 3, 5, 7, 11), (13, 4), (len(full),)):
+        monkeypatch.setattr(mod, "BRIDGE", _tc_bridge(_tc_split(full, sizes)))
+        events = _tc_post(mod, _tc_req(), stream=True)
+        reasoning, content, calls, order = _tc_stream_summary(events)
+        assert reasoning == "The user wants README.md read.", sizes
+        assert content == "Opening README.md now.", sizes
+        for tok in forbidden:
+            assert tok not in reasoning and tok not in content, (sizes, tok)
+        assert len(calls) == 1 and calls[0]["name"] == "Read" and calls[0]["id"].startswith("call_")
+        assert calls[0]["arguments"] == {"file_path": "README.md"}
+        # tool_calls delta comes after every content/reasoning delta, then the final finish_reason chunk
+        text_pos = [i for i, e in enumerate(events) if e.get("choices") and
+                    (e["choices"][0]["delta"].get("content") or e["choices"][0]["delta"].get("reasoning_content"))]
+        assert max(text_pos) < min(order)
+        tc_chunk = events[order[0]]["choices"][0]["delta"]["tool_calls"][0]
+        assert tc_chunk["index"] == 0 and tc_chunk["type"] == "function"
+        assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_tool_call_with_reasoning_non_streaming(monkeypatch):
+    import json
+
+    mod = _tc_load(monkeypatch, "serve_muse_tc_rs")
+    full = (" to=self<|message|>I should open README.md with Read.<|eom|>"
+            "<|start|>assistant to=Read<|message|>" + _TC_READ)
+    monkeypatch.setattr(mod, "BRIDGE", _tc_bridge(_tc_split(full, (4, 9))))
+    body = _tc_post(mod, _tc_req())
+    msg = body["choices"][0]["message"]
+    assert msg["reasoning_content"] == "I should open README.md with Read."
+    assert msg["content"] is None
+    assert [t["function"]["name"] for t in msg["tool_calls"]] == ["Read"]
+    assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"file_path": "README.md"}
+    assert body["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_tool_call_multiple_params_json_types_and_parallel(monkeypatch):
+    import json
+
+    mod = _tc_load(monkeypatch, "serve_muse_tc_ty")
+    args = {"label": "42", "count": 3, "ratio": 0.25, "enabled": False, "extra": None,
+            "tags": ["a", {"b": 1}], "note": "  keep spaces\nand lines  ", "free": {"k": [1, 2]}}
+    tc = {"id": "x", "type": "function", "function": {"name": "Configure", "arguments": json.dumps(args)}}
+    call_text = mod._render_atem(tc)
+    assert '<atem:parameter name="enabled">false</atem:parameter>' in call_text
+    assert '<atem:parameter name="extra">null</atem:parameter>' in call_text
+    full = (" to=Configure<|message|>" + call_text + "<|eom|>"
+            "<|start|>assistant to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n"
+            "<atem:parameter name=\"command\">true</atem:parameter>\n</atem:invoke>\n</atem:function_calls>")
+    for stream in (False, True):
+        monkeypatch.setattr(mod, "BRIDGE", _tc_bridge(_tc_split(full, (3, 8, 1))))
+        if stream:
+            _, content, calls, _ = _tc_stream_summary(_tc_post(mod, _tc_req("configure"), stream=True))
+            got = [(c["name"], c["arguments"]) for c in calls]
+        else:
+            body = _tc_post(mod, _tc_req("configure"))
+            content = body["choices"][0]["message"]["content"] or ""
+            got = [(t["function"]["name"], json.loads(t["function"]["arguments"]))
+                   for t in body["choices"][0]["message"]["tool_calls"]]
+        assert content == ""
+        # schema string params stay strings ("42", "true"), JSON-typed params round-trip to JSON types
+        assert got == [("Configure", args), ("Bash", {"command": "true"})], stream
+    # Without a schema the official value parser (json, allow_non_json, no strip) is used.
+    calls, _ = mod.parse_atem_tool_calls(call_text, {})
+    assert json.loads(calls[0]["function"]["arguments"])["label"] == 42
+    assert json.loads(calls[0]["function"]["arguments"])["note"] == "  keep spaces\nand lines  "
+
+
+def test_tool_call_round_trip_prompt(monkeypatch):
+    import json
+
+    mod = _tc_load(monkeypatch, "serve_muse_tc_rt")
+    monkeypatch.setattr(mod, "BRIDGE", _tc_bridge([" to=self<|message|>Need the file.<|eom|>"
+                                                  "<|start|>assistant to=Read<|message|>" + _TC_READ]))
+    first = _tc_post(mod, _tc_req())["choices"][0]["message"]
+    # What the Anthropic gateway sends back next turn (OpenAI shape; tool result has only tool_call_id).
+    messages = [
+        {"role": "user", "content": "Use the Read tool to open README.md"},
+        {"role": "assistant", "content": "", "reasoning_content": first["reasoning_content"],
+         "tool_calls": first["tool_calls"]},
+        {"role": "tool", "tool_call_id": first["tool_calls"][0]["id"], "content": "# Moat\nhello"},
+    ]
+    p = mod.format_chat_prompt(messages, tools=_TC_TOOLS)
+    assert p.endswith(
+        "<|start|>user<|message|>Use the Read tool to open README.md<|eot|>"
+        "<|start|>assistant to=self<|message|>Need the file.<|eom|>"
+        "<|start|>assistant to=Read<|message|>" + _TC_READ + "<|eot|>"
+        "<|start|>tool Read<|message|><tool_output name=\"Read\">\n# Moat\nhello\n</tool_output><|eot|>"
+        "<|start|>assistant"
+    )
+    # Tool definitions are rendered exactly like chat_template.jinja render_tool_defs.
+    assert "// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"Read\"" in p
+    assert ('"required": ["file_path"], "additionalProperties": false}' in p)
+    assert "Tool Use Constraints:\nYou can only invoke one tool call in a single message." in p
+    assert '# Valid recipients: "self", "commentary", "[func_name] (e.g., Read)", "user".' in p
+    # Parallel calls + commentary body + several tool results.
+    messages2 = messages[:1] + [
+        {"role": "assistant", "content": "Checking both.", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": json.dumps({"command": "ls"})}},
+            {"id": "c2", "type": "function", "function": {"name": "Read", "arguments": {"file_path": "a"}}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "x"},
+        {"role": "tool", "tool_call_id": "c2", "content": "y"},
+    ]
+    p2 = mod.format_chat_prompt(messages2, tools=_TC_TOOLS)
+    assert ("<|start|>assistant to=commentary<|message|>Checking both.<|eom|>"
+            "<|start|>assistant to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n"
+            "<atem:parameter name=\"command\">ls</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>"
+            "<|start|>assistant to=Read<|message|><atem:function_calls>\n<atem:invoke name=\"Read\">\n"
+            "<atem:parameter name=\"file_path\">a</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>"
+            "<|start|>tool Bash<|message|><tool_output name=\"Bash\">\nx\n</tool_output><|eot|>"
+            "<|start|>tool Read<|message|><tool_output name=\"Read\">\ny\n</tool_output><|eot|>") in p2
+
+
+def test_tool_call_inline_block_and_turn_end(monkeypatch):
+    import json
+
+    mod = _tc_load(monkeypatch, "serve_muse_tc_in")
+    # Inline <atem:function_calls> inside a to=user message is still a tool call (text before it stays content).
+    monkeypatch.setattr(mod, "BRIDGE", _tc_bridge(_tc_split(" to=user<|message|>Sure. " + _TC_READ, (6,))))
+    for stream in (False, True):
+        if stream:
+            _, content, calls, _ = _tc_stream_summary(_tc_post(mod, _tc_req(), stream=True))
+            names = [c["name"] for c in calls]
+        else:
+            msg = _tc_post(mod, _tc_req())["choices"][0]["message"]
+            content, names = msg["content"], [t["function"]["name"] for t in msg["tool_calls"]]
+        assert content == "Sure. " and names == ["Read"], stream
+    # A hallucinated tool result after the call ends the turn: generation is cancelled, nothing leaks.
+    state = {}
+    deltas = [" to=Read<|message|>" + _TC_READ + "<|eom|>", "<|start|>tool Read<|message|>",
+              "<tool_output name=\"Read\">\nfake\n</tool_output>", "more", "more"]
+    monkeypatch.setattr(mod, "BRIDGE", _tc_bridge(deltas, state))
+    body = _tc_post(mod, _tc_req())
+    msg = body["choices"][0]["message"]
+    assert msg["content"] is None and len(msg["tool_calls"]) == 1
+    assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"file_path": "README.md"}
+    assert state["closed"] and state["sent"] == 2
+    assert body["choices"][0]["finish_reason"] == "tool_calls"

@@ -13,6 +13,7 @@ Features:
 """
 from __future__ import annotations
 
+import html
 import json
 import math
 import os
@@ -301,33 +302,68 @@ def _render_atem(tc: dict) -> str:
     return "".join(out)
 
 
+def _tojson(v) -> str:
+    """HF transformers' chat-template `tojson` (ensure_ascii=False, insertion order, default separators)."""
+    return json.dumps(v, ensure_ascii=False)
+
+
+def _fn_line(name: str, fn: dict) -> str:
+    desc = fn.get("description") or ""
+    p = fn.get("parameters") or {}
+    if isinstance(p, dict) and len(p) == 0:
+        ps = '{"type": "object", "properties": {}, "additionalProperties": false}'
+    elif isinstance(p, dict) and "additionalProperties" not in p:
+        ps = _tojson(p)[:-1] + ', "additionalProperties": false}'
+    else:
+        ps = _tojson(p)
+    return f'\n{{"name": {_esc(_tojson(name))}, "description": {_esc(_tojson(desc))}, "parameters": {_esc(ps)}}}'
+
+
 def _render_tool_defs(tools: list) -> str:
-    lines = [
-        "In this environment you have access to a set of tools you can use to answer the user's question.",
-        "",
-        'You can invoke a function by writing a "<atem:function_calls>" block like the following:',
-        "<atem:function_calls>",
-        '<atem:invoke name="$FUNCTION_NAME">',
-        '<atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>',
-        "...",
-        "</atem:invoke>",
-        "</atem:function_calls>",
-        "",
-        "// Function schemas",
+    """Byte-exact port of chat_template.jinja `render_tool_defs` for OpenAI function tools (then `| trim`)."""
+    out = [
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n",
+        'You can invoke a function by writing a "<atem:function_calls>" block like the following:\n',
+        '<atem:function_calls>\n<atem:invoke name="$FUNCTION_NAME">\n<atem:parameter name="$PARAMETER_NAME">'
+        "$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n",
+        "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
+        "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is "
+        "parsed with regular expressions.\n",
+        "Here are the functions available in JSONSchema format:\n",
     ]
+    meta = ""
+    fns = ""
+    loose = False
     for tool in tools:
-        fn = tool.get("function") if isinstance(tool, dict) and isinstance(tool.get("function"), dict) else tool
-        if not isinstance(fn, dict):
+        if not isinstance(tool, dict):
             continue
-        name = str(fn.get("name", ""))
-        desc = str(fn.get("description", "") or "")
-        params = fn.get("parameters") or {"type": "object", "properties": {}, "additionalProperties": False}
-        if isinstance(params, dict) and "additionalProperties" not in params:
-            params = {**params, "additionalProperties": False}
-        lines.append(
-            f'{{"name": {_esc(json.dumps(name))}, "description": {_esc(json.dumps(desc))}, "parameters": {_esc(json.dumps(params, ensure_ascii=False))}}}'
-        )
-    return "\n".join(lines)
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        if not loose:
+            meta += '\n{"name": "", "description": ""}'
+            loose = True
+        fns += _fn_line(str(fn.get("name", "")), fn)
+    out.append("// Tool metadata" + meta + "\n// Function schemas" + fns)
+    out.append("\n\n")
+    out.append(
+        "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call "
+        "as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` "
+        "rather than `example_tool_name_1.example_function_name_1`)\n\n"
+        "to=example_tool_name_1.example_function_name_1\n\n"
+        '<atem:function_calls>\n<atem:invoke name="example_tool_name_1.example_function_name_1">\n'
+        '<atem:parameter name="example_parameter_1">value_1</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "to=example_tool_name_2.example_function_name_2\n\n"
+        '<atem:function_calls>\n<atem:invoke name="example_tool_name_2.example_function_name_2">\n'
+        '<atem:parameter name="example_parameter_2">This is the value for the second parameter\nthat can span\n'
+        '"multiple" lines\n</atem:parameter>\n'
+        '<atem:parameter name="example_parameter_3">value_3</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>\n\n"
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them "
+        "across separate messages in the same assistant turn, one per message."
+    )
+    return "".join(out).strip()
 
 
 def _render_valid_recipients(tools: Optional[list]) -> str:
@@ -356,6 +392,19 @@ def _render_valid_recipients(tools: Optional[list]) -> str:
     lines.append("")
     lines.append(f"# Valid recipients: {', '.join(recs)}.")
     return "\n".join(lines)
+
+
+def _tool_name_for_call_id(messages: list, tcid) -> Optional[str]:
+    """Template rule: a `tool` message without `name` takes the function name of the matching tool_call id."""
+    name = str(tcid) if tcid else ""
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        for tc in m.get("tool_calls") or []:
+            if isinstance(tc, dict) and tcid is not None and tc.get("id") == tcid:
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                name = str(fn.get("name", "") or name)
+    return name or None
 
 
 def format_chat_prompt(
@@ -413,7 +462,7 @@ def format_chat_prompt(
         elif role == "user":
             out.extend(["<|start|>user<|message|>", render_content(msg.get("content")), EOT_TOKEN])
         elif role == "tool":
-            tname = msg.get("name") or msg.get("tool_call_id") or "tool"
+            tname = msg.get("name") or _tool_name_for_call_id(messages, msg.get("tool_call_id")) or "tool"
             out.extend([
                 f"<|start|>tool {_esc_header(tname)}<|message|><tool_output name=\"{_esc_attr(tname)}\">\n",
                 render_content(msg.get("content")),
@@ -469,7 +518,7 @@ def _normalize_stops(stop) -> List[str]:
 
 
 _CHANNEL_HEADER_RE = re.compile(
-    r"^\s*(?:<\|eom\|>\s*)?(?:<\|start\|>\s*)?(?:assistant\s+)?to=([a-zA-Z0-9_.-]+)\s*<\|message\|>"
+    r"^\s*(?:<\|eom\|>\s*)?(?:<\|start\|>\s*)?(?:assistant\s+)?to=([^\s<]+)\s*<\|message\|>"
 )
 _CONTROL_TOKEN_RE = re.compile(r"<\|(?:start|message|eom|eot|end_of_text)\|>")
 _BOUNDARY_TAGS = ("<|eom|>", "<|start|>", "<|eot|>", "<|end_of_text|>")
@@ -535,7 +584,7 @@ def _could_be_header_prefix(s: str) -> bool:
         return False
     i += 3
     j = i
-    while j < n and (s[j].isalnum() or s[j] in "_.-"):
+    while j < n and not s[j].isspace() and s[j] != "<":
         j += 1
     if j == n:
         return True
@@ -546,69 +595,180 @@ def _could_be_header_prefix(s: str) -> bool:
     return "<|message|>".startswith(rem) or rem.startswith("<|message|>")
 
 
-def _trailing_tag_prefix_len(s: str) -> int:
-    """Length of the longest suffix of `s` that is a non-empty prefix of a boundary control tag."""
-    max_k = min(len(s), _MAX_TAG_LEN - 1)
+def _trailing_tag_prefix_len(s: str, extra_tags: Tuple[str, ...] = ()) -> int:
+    """Length of the longest suffix of `s` that is a non-empty prefix of a boundary control tag (or extra tag)."""
+    tags = _BOUNDARY_TAGS + tuple(extra_tags)
+    max_k = min(len(s), max(len(t) for t in tags) - 1)
     for k in range(max_k, 0, -1):
         suf = s[-k:]
-        if suf[0] == "<" and any(tag.startswith(suf) for tag in _BOUNDARY_TAGS):
+        if suf[0] == "<" and any(tag.startswith(suf) for tag in tags):
             return k
     return 0
 
 
-class MuseChannelParser:
-    """Incremental parser splitting Muse-Glimmer-1.5 channels into reasoning_content and content.
+_TOOL_CALL_ID_PREFIX = "call_"
+_ATEM_OPEN = "<atem:function_calls>"
+# Official Muse-Glimmer-1.5 response_template (tokenizer_config.json) patterns for tool calls.
+_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\b[^>]*?\bname="(?P<name>[^"]+)"[^>]*>(?P<body>[\s\S]*?)</atem:invoke>')
+_ATEM_PARAM_RE = re.compile(
+    r'<atem:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>(?P<value>[\s\S]*?)</atem:parameter>'
+)
+_ATEM_BLOCK_RE = re.compile(r"<atem:function_calls>[\s\S]*?(?:</atem:function_calls>|\Z)")
+_FOREIGN_ROLE_RE = re.compile(r"^\s*(?:<\|start\|>\s*)?(?:tool|user|system|developer)\b")
+_GENERIC_TOOL_RECIPIENTS = ("tool", "tools", "functions", "function")
 
-    Handles both streaming SSE deltas and non-streaming responses:
-      - `to=self<|message|>...` -> emits `("reasoning", text)`
-      - `to=user<|message|>...` -> emits `("content", text)`
-      - Other recipients (e.g. `to=commentary`) are not leaked into `content`
-      - Plain responses without channel markers fall back cleanly to `("content", text)`
-      - Strips all control tokens (`<|start|>`, `<|message|>`, `<|eom|>`, `<|eot|>`, `<|end_of_text|>`)
+
+def _tool_param_types(tools: Optional[list]) -> Dict[str, Dict[str, object]]:
+    """{function name: {param: JSON-schema type}} used to keep string params as strings."""
+    out: Dict[str, Dict[str, object]] = {}
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = fn.get("name")
+        params = fn.get("parameters")
+        if not name or not isinstance(params, dict):
+            continue
+        props = params.get("properties")
+        if isinstance(props, dict):
+            out[str(name)] = {str(k): (v.get("type") if isinstance(v, dict) else None) for k, v in props.items()}
+    return out
+
+
+def _coerce_atem_value(raw: str, ptype) -> object:
+    """Invert _render_atem: JSON-typed values back to JSON (value_parser json, allow_non_json, strip False)."""
+    if ptype == "string" or (isinstance(ptype, list) and ptype and all(t == "string" for t in ptype)):
+        return raw
+    try:
+        val = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return raw
+    if isinstance(val, float) and not math.isfinite(val):
+        return raw
+    return val
+
+
+def _new_tool_call(name: str, args: dict) -> dict:
+    return {
+        "id": _TOOL_CALL_ID_PREFIX + uuid.uuid4().hex[:24],
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+    }
+
+
+def parse_atem_tool_calls(text: str, tool_types: Optional[Dict[str, Dict[str, object]]] = None) -> Tuple[List[dict], str]:
+    """Parse every complete `<atem:invoke name=..>..</atem:invoke>` in `text`.
+
+    Returns (OpenAI tool_calls, leftover text outside the <atem:function_calls> blocks)."""
+    tool_types = tool_types or {}
+    calls: List[dict] = []
+    for m in _ATEM_INVOKE_RE.finditer(text):
+        name = html.unescape(m.group("name"))
+        types = tool_types.get(name, {})
+        args: Dict[str, object] = {}
+        for pm in _ATEM_PARAM_RE.finditer(m.group("body")):
+            key = html.unescape(pm.group("key"))
+            args[key] = _coerce_atem_value(pm.group("value"), types.get(key))
+        calls.append(_new_tool_call(name, args))
+    leftover = _ATEM_BLOCK_RE.sub("", text)
+    leftover = _ATEM_INVOKE_RE.sub("", leftover)
+    return calls, leftover
+
+
+class MuseChannelParser:
+    """Incremental parser for Muse-Glimmer-1.5 assistant output (streaming SSE and non-streaming).
+
+    Message format (chat_template.jinja / tokenizer_config.json response_template):
+      - `to=self<|message|>...<|eom|>`       -> emits `("reasoning", text)`
+      - `to=user<|message|>...<|eot|>`       -> emits `("content", text)`
+      - `to=commentary<|message|>...<|eom|>` -> emits `("content", text)` (user-visible pre-tool update)
+      - `to=<tool name><|message|><atem:function_calls>\\n<atem:invoke name="X">\\n
+         <atem:parameter name="k">v</atem:parameter>\\n</atem:invoke>\\n</atem:function_calls><|eot|>`
+                                             -> emits `("tool_call", {"id", "type", "function": {name, arguments}})`
+        (parallel calls are consecutive messages separated by `<|eom|>`; the last one ends with `<|eot|>`).
+      - An inline `<atem:function_calls>` block inside a user/commentary message is also parsed as a tool call.
+      - Plain responses without channel markers fall back cleanly to `("content", text)`.
+      - Control tokens never leak; a hallucinated non-assistant header (`<|start|>tool ...`) or `<|eot|>` sets
+        `done` so the caller can stop generation.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, tools: Optional[list] = None) -> None:
         self.state: str = "INIT"  # INIT | HEADER | BODY
-        self.channel: str = "content"  # reasoning | content | ignore
+        self.channel: str = "content"  # reasoning | content | tool | ignore
         self.buf: str = ""
+        self.recipient: Optional[str] = None
+        self.tool_buf: str = ""
+        self.inline_tool: bool = False
+        self.tool_types = _tool_param_types(tools)
+        self.n_tool_calls: int = 0
+        self.done: bool = False
 
     def _set_recipient(self, recipient: str) -> None:
-        rec = recipient.strip().lower()
-        if rec == "self":
+        rec = recipient.strip()
+        low = rec.lower()
+        self.recipient = rec
+        self.tool_buf = ""
+        self.inline_tool = False
+        if low == "self":
             self.channel = "reasoning"
-        elif rec == "user":
+        elif low in ("user", "commentary"):
             self.channel = "content"
         else:
-            self.channel = "ignore"
+            self.channel = "tool"
 
-    def feed(self, delta: str) -> List[Tuple[str, str]]:
-        if not delta:
+    def _finish_tool(self, out: List[Tuple[str, object]]) -> None:
+        text = self.tool_buf
+        self.tool_buf = ""
+        calls, leftover = parse_atem_tool_calls(text, self.tool_types)
+        if not calls and not self.inline_tool and self.recipient:
+            # Recipient-addressed call without an atem block: accept a bare JSON-object body.
+            rec = self.recipient
+            if rec.lower().startswith("functions."):
+                rec = rec[len("functions."):]
+            body = text.strip()
+            if rec.lower() not in _GENERIC_TOOL_RECIPIENTS and body.startswith("{"):
+                try:
+                    args = json.loads(body)
+                except json.JSONDecodeError:
+                    args = None
+                if isinstance(args, dict):
+                    calls = [_new_tool_call(rec, args)]
+        for c in calls:
+            out.append(("tool_call", c))
+            self.n_tool_calls += 1
+        if self.inline_tool and leftover:
+            out.append(("content", leftover))
+        self.inline_tool = False
+        self.channel = "ignore"
+
+    def _hold_len(self) -> int:
+        extra = (_ATEM_OPEN,) if self.channel == "content" else ()
+        return _trailing_tag_prefix_len(self.buf, extra)
+
+    def feed(self, delta: str) -> List[Tuple[str, object]]:
+        if not delta or self.done:
             return []
         self.buf += delta
-        out: List[Tuple[str, str]] = []
-        while self.buf:
-            if self.state == "INIT":
+        out: List[Tuple[str, object]] = []
+        while self.buf and not self.done:
+            if self.state in ("INIT", "HEADER"):
                 m = _CHANNEL_HEADER_RE.match(self.buf)
                 if m:
                     self._set_recipient(m.group(1))
                     self.buf = self.buf[m.end():]
                     self.state = "BODY"
                     continue
+                if self.state == "HEADER" and _FOREIGN_ROLE_RE.match(self.buf):
+                    # The model started another role's message (e.g. a fake tool result): end of the turn.
+                    self.done = True
+                    self.buf = ""
+                    break
                 if _could_be_header_prefix(self.buf):
                     break
-                self.channel = "content"
-                self.state = "BODY"
-                continue
-
-            if self.state == "HEADER":
-                m = _CHANNEL_HEADER_RE.match(self.buf)
-                if m:
-                    self._set_recipient(m.group(1))
-                    self.buf = self.buf[m.end():]
+                if self.state == "INIT":
+                    self.channel = "content"
                     self.state = "BODY"
                     continue
-                if _could_be_header_prefix(self.buf):
-                    break
                 # Unexpected text after <|eom|>: scan forward for next <|message|> if any
                 msg_pos = self.buf.find("<|message|>")
                 if msg_pos >= 0:
@@ -628,39 +788,68 @@ class MuseChannelParser:
                 if p >= 0 and (earliest_pos < 0 or p < earliest_pos):
                     earliest_pos = p
                     earliest_tag = tag
+            if self.channel == "content":
+                ap = self.buf.find(_ATEM_OPEN)
+                if ap >= 0 and (earliest_pos < 0 or ap < earliest_pos):
+                    if ap > 0:
+                        out.append(("content", self.buf[:ap]))
+                    self.buf = self.buf[ap:]
+                    self.channel = "tool"
+                    self.inline_tool = True
+                    self.tool_buf = ""
+                    continue
             if earliest_pos >= 0:
                 chunk = self.buf[:earliest_pos]
-                if chunk and self.channel in ("reasoning", "content"):
+                if self.channel == "tool":
+                    self.tool_buf += chunk
+                    self._finish_tool(out)
+                elif chunk and self.channel in ("reasoning", "content"):
                     out.append((self.channel, chunk))
                 self.buf = self.buf[earliest_pos + len(earliest_tag):]
                 self.state = "HEADER"
+                if earliest_tag in (EOT_TOKEN, EOS_TOKEN):
+                    self.done = True
+                    self.buf = ""
                 continue
-            hold = _trailing_tag_prefix_len(self.buf)
+            hold = self._hold_len()
             emit = self.buf[: len(self.buf) - hold] if hold else self.buf
             self.buf = self.buf[len(self.buf) - hold :] if hold else ""
-            if emit and self.channel in ("reasoning", "content"):
+            if self.channel == "tool":
+                self.tool_buf += emit
+            elif emit and self.channel in ("reasoning", "content"):
                 out.append((self.channel, emit))
             break
         return out
 
-    def flush(self) -> List[Tuple[str, str]]:
-        out: List[Tuple[str, str]] = []
-        if not self.buf:
+    def flush(self) -> List[Tuple[str, object]]:
+        out: List[Tuple[str, object]] = []
+        if self.done:
+            self.buf = ""
             return out
-        if self.state == "INIT":
+        if self.state == "INIT" and self.buf:
             m = _CHANNEL_HEADER_RE.match(self.buf)
             if m:
                 self._set_recipient(m.group(1))
-                rest = _CONTROL_TOKEN_RE.sub("", self.buf[m.end():])
-                if rest and self.channel in ("reasoning", "content"):
-                    out.append((self.channel, rest))
+                self.buf = self.buf[m.end():]
+                self.state = "BODY"
             elif not _could_be_header_prefix(self.buf):
-                cleaned = _CONTROL_TOKEN_RE.sub("", self.buf)
-                if cleaned:
-                    out.append(("content", cleaned))
-        elif self.state == "BODY":
+                self.channel = "content"
+                self.state = "BODY"
+        if self.state == "BODY":
             cleaned = _CONTROL_TOKEN_RE.sub("", self.buf)
-            if cleaned and self.channel in ("reasoning", "content"):
+            self.buf = ""
+            if self.channel == "content" and _ATEM_OPEN in cleaned:
+                ap = cleaned.find(_ATEM_OPEN)
+                if ap > 0:
+                    out.append(("content", cleaned[:ap]))
+                self.channel = "tool"
+                self.inline_tool = True
+                self.tool_buf = ""
+                cleaned = cleaned[ap:]
+            if self.channel == "tool":
+                self.tool_buf += cleaned
+                self._finish_tool(out)
+            elif cleaned and self.channel in ("reasoning", "content"):
                 out.append((self.channel, cleaned))
         # In HEADER state, discard incomplete trailing control header
         self.buf = ""
@@ -1084,31 +1273,42 @@ class OpenAIMuseHandler(BaseHTTPRequestHandler):
 
         if not stream:
             try:
-                parser = MuseChannelParser() if is_chat else None
+                parser = MuseChannelParser(tools=tools) if is_chat else None
                 content_chunks: List[str] = []
                 reasoning_chunks: List[str] = []
+                tool_calls: List[dict] = []
                 fin = "stop"
                 stats = {}
-                for delta, fin_r, st in BRIDGE.submit_generate(prompt_ids=prompt_ids, max_tokens=max_tokens, stop=stop):
-                    if delta:
-                        if parser is not None:
-                            for ch, txt in parser.feed(delta):
-                                if ch == "reasoning":
-                                    reasoning_chunks.append(txt)
-                                elif ch == "content":
-                                    content_chunks.append(txt)
-                        else:
-                            content_chunks.append(delta)
-                    if fin_r is not None:
-                        fin = fin_r
-                    if st is not None:
-                        stats = st
-                if parser is not None:
-                    for ch, txt in parser.flush():
+
+                def _collect(events) -> None:
+                    for ch, val in events:
                         if ch == "reasoning":
-                            reasoning_chunks.append(txt)
+                            reasoning_chunks.append(val)
                         elif ch == "content":
-                            content_chunks.append(txt)
+                            content_chunks.append(val)
+                        elif ch == "tool_call":
+                            tool_calls.append(val)
+
+                gen = BRIDGE.submit_generate(prompt_ids=prompt_ids, max_tokens=max_tokens, stop=stop)
+                try:
+                    for delta, fin_r, st in gen:
+                        if delta:
+                            if parser is not None:
+                                _collect(parser.feed(delta))
+                            else:
+                                content_chunks.append(delta)
+                        if fin_r is not None:
+                            fin = fin_r
+                        if st is not None:
+                            stats = st
+                        if parser is not None and parser.done:
+                            break  # turn ended (e.g. hallucinated tool result header): cancel generation
+                finally:
+                    gen.close()
+                if parser is not None:
+                    _collect(parser.flush())
+                if tool_calls:
+                    fin = "tool_calls"
                 text = "".join(content_chunks)
                 reasoning_text = "".join(reasoning_chunks)
                 usage = {
@@ -1117,9 +1317,11 @@ class OpenAIMuseHandler(BaseHTTPRequestHandler):
                     "total_tokens": stats.get("total_tokens", len(prompt_ids)),
                 }
                 if is_chat:
-                    msg_obj = {"role": "assistant", "content": text}
+                    msg_obj = {"role": "assistant", "content": text if (text or not tool_calls) else None}
                     if reasoning_text:
                         msg_obj["reasoning_content"] = reasoning_text
+                    if tool_calls:
+                        msg_obj["tool_calls"] = tool_calls
                     resp = {
                         "id": cid, "object": "chat.completion", "created": created, "model": req_model,
                         "choices": [{"index": 0, "message": msg_obj, "finish_reason": fin}],
@@ -1154,38 +1356,54 @@ class OpenAIMuseHandler(BaseHTTPRequestHandler):
                     "id": cid, "object": "chat.completion.chunk", "created": created, "model": req_model,
                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
                 })
-            parser = MuseChannelParser() if is_chat else None
+            parser = MuseChannelParser(tools=tools) if is_chat else None
             fin = "stop"
             stats = {}
-            for delta, fin_r, st in BRIDGE.submit_generate(prompt_ids=prompt_ids, max_tokens=max_tokens, stop=stop):
-                if delta:
-                    if parser is not None:
-                        for ch, txt in parser.feed(delta):
-                            if not txt:
-                                continue
-                            delta_obj = {"reasoning_content": txt} if ch == "reasoning" else {"content": txt}
-                            sse_send({
-                                "id": cid, "object": "chat.completion.chunk", "created": created, "model": req_model,
-                                "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
-                            })
-                    else:
-                        sse_send({
-                            "id": cid, "object": "text_completion", "created": created, "model": req_model,
-                            "choices": [{"index": 0, "text": delta, "finish_reason": None}],
-                        })
-                if fin_r is not None:
-                    fin = fin_r
-                if st is not None:
-                    stats = st
-            if parser is not None:
-                for ch, txt in parser.flush():
-                    if not txt:
+            n_tool = 0
+
+            def _send_events(events) -> None:
+                nonlocal n_tool
+                for ch, val in events:
+                    if not val:
                         continue
-                    delta_obj = {"reasoning_content": txt} if ch == "reasoning" else {"content": txt}
+                    if ch == "tool_call":
+                        delta_obj = {"tool_calls": [{
+                            "index": n_tool, "id": val["id"], "type": "function",
+                            "function": {"name": val["function"]["name"], "arguments": val["function"]["arguments"]},
+                        }]}
+                        n_tool += 1
+                    elif ch == "reasoning":
+                        delta_obj = {"reasoning_content": val}
+                    else:
+                        delta_obj = {"content": val}
                     sse_send({
                         "id": cid, "object": "chat.completion.chunk", "created": created, "model": req_model,
                         "choices": [{"index": 0, "delta": delta_obj, "finish_reason": None}],
                     })
+
+            gen = BRIDGE.submit_generate(prompt_ids=prompt_ids, max_tokens=max_tokens, stop=stop)
+            try:
+                for delta, fin_r, st in gen:
+                    if delta:
+                        if parser is not None:
+                            _send_events(parser.feed(delta))
+                        else:
+                            sse_send({
+                                "id": cid, "object": "text_completion", "created": created, "model": req_model,
+                                "choices": [{"index": 0, "text": delta, "finish_reason": None}],
+                            })
+                    if fin_r is not None:
+                        fin = fin_r
+                    if st is not None:
+                        stats = st
+                    if parser is not None and parser.done:
+                        break  # turn ended (e.g. hallucinated tool result header): cancel generation
+            finally:
+                gen.close()
+            if parser is not None:
+                _send_events(parser.flush())
+            if n_tool:
+                fin = "tool_calls"
 
             final_obj = {
                 "id": cid,
