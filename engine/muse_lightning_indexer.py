@@ -764,7 +764,11 @@ class MuseRuntimeLightningIndexer:
         cur_blks: List[int] = []
         for b, s in enumerate(sids):
             st = eng.streams[s]
-            cur_blks.append(st.pos // DEFAULT_BLOCK_SIZE)
+            cur_blk = st.pos // DEFAULT_BLOCK_SIZE
+            cur_blks.append(cur_blk)
+            # Defensive: the page table below references (cur_blk + 1); make sure the lease covers it.
+            while len(st.lease.logical_to_phys) * bpt < cur_blk + 2:
+                eng.kv_pool.tree.grow_lease(st.lease, 1)
             pblks = []
             for pg in st.lease.logical_to_phys:
                 base = int(pg) * bpt

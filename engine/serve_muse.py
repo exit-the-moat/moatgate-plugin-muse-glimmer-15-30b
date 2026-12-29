@@ -1452,15 +1452,18 @@ def main() -> None:
     t_http = threading.Thread(target=srv.serve_forever, name="http-muse15", daemon=True)
     t_http.start()
     log(f"HTTP listener bound on http://{HOST}:{PORT} (serving /health=loading until READY)...")
+    clean = False
     try:
         BRIDGE = MuseServingBridge()
         if REQUEST_STOP.is_set():
             BRIDGE.stop()
         BRIDGE.run_worker_loop()
+        clean = True
     finally:
         srv.shutdown()
         srv.server_close()
-        print("MOATGATE_CLOSED", flush=True)
+        if clean:
+            print("MOATGATE_CLOSED", flush=True)
 
 
 if __name__ == "__main__":

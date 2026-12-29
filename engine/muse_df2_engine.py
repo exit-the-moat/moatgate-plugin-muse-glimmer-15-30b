@@ -2165,7 +2165,9 @@ class MuseDF2Engine(MuseEngine):
         bpt = KV_PAGE_TOKENS // DEFAULT_BLOCK_SIZE
         for s in sids:
             st = self.streams[s]
-            while len(st.lease.logical_to_phys) * KV_PAGE_TOKENS < st.pos + 32:
+            # Keep the block after the current one allocated too: the 16-token verify block can spill into it
+            # and the Lightning Indexer page table always references (cur_blk + 1).
+            while len(st.lease.logical_to_phys) * KV_PAGE_TOKENS < st.pos + 2 * DEFAULT_BLOCK_SIZE:
                 self.kv_pool.tree.grow_lease(st.lease, 1)
         ck = tuple(
             (s, self.streams[s].swa_slot, len(self.streams[s].lease.logical_to_phys),
